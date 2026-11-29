@@ -8,7 +8,9 @@ tagged:
   1. read EXIF GPS + timestamp  (exiftool, batched)
   2. resolve location:
        - embedded GPS if present, else the mean GPS of the surrounding folder
-         (a day's photos are usually taken within a small area), else --region
+         (a day's photos are usually taken within a small area), else a GPS
+         track file (.gpx/.LOG/.TES) found in the photo folders, matched to
+         each photo by capture time, else --region
      and pick the month (EXIF date, else parsed from folder names like
      "260128-Botanic_Garden" / "2601-Singapur")
   3. build a candidate shortlist from the offline eBird region x month tables,
@@ -89,6 +91,7 @@ See --help for all options. Examples:
 """
 
 import argparse
+import bisect
 import csv
 import glob
 import io
@@ -96,12 +99,13 @@ import json
 import os
 import errno
 import re
+import struct
 import subprocess
 import sys
 import threading
 import time
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -812,10 +816,15 @@ def compute_dir_gps(meta_map: dict[str, dict]) -> dict[Path, tuple[float, float]
     return {d: (s[0] / s[2], s[1] / s[2]) for d, s in sums.items() if s[2] > 0}
 
 
-def resolve_location(path: Path, meta: dict, dir_gps: dict[Path, tuple[float, float]]):
-    """(lat, lon, source) - embedded GPS, else folder-mean GPS, else (None, None).
+def resolve_location(path: Path, meta: dict,
+                     dir_gps: dict[Path, tuple[float, float]],
+                     tracker_map: dict | None = None):
+    """(lat, lon, source) - embedded GPS, else folder-mean GPS, else a GPS
+    track-file match (by capture time), else (None, None).
 
-    source is one of "embedded" / "folder-mean" / "none".
+    source is one of "embedded" / "folder-mean" / "tracker" / "none".
+    `tracker_map` maps str(resolved photo folder) -> _TrackerInfo (see
+    build_tracker_registry).
     """
     if meta.get("lat") is not None and meta.get("lon") is not None:
         return meta["lat"], meta["lon"], "embedded"
@@ -827,6 +836,12 @@ def resolve_location(path: Path, meta: dict, dir_gps: dict[Path, tuple[float, fl
             lat, lon = dir_gps[d]
             return lat, lon, "folder-mean"
         d = d.parent
+    if tracker_map:
+        info = tracker_map.get(str(path.resolve().parent))
+        if info is not None:
+            loc = info.lookup(meta.get("datetime"))
+            if loc is not None:
+                return loc[0], loc[1], "tracker"
     return None, None, "none"
 
 
@@ -858,6 +873,312 @@ def folder_date(path: Path) -> datetime | None:
         except ValueError:
             continue
     return None
+
+
+# --------------------------------------------------------------------------
+# GPS TRACK FALLBACK  (.gpx / .LOG / .TES)
+# --------------------------------------------------------------------------
+# A dedicated GPS tracker may sit in the photo folder: a Canon GP-E2 logger
+# writes .LOG (NMEA $GPRMC), a Holux logger writes .TES (16-byte binary), or
+# anything writes .gpx. When photos carry no GPS tag, the track is used as the
+# GPS source by matching each photo's capture time to the nearest track point
+# (so the region resolves from coordinates instead of silently falling back).
+# .gpx/.LOG carry full timestamps. The Holux .TES stores only time-of-day, so
+# its recording DATE is inferred from the photos: it is used only when every
+# photo under the tracker's folder shares a single capture date (otherwise it
+# is skipped as ambiguous). A constant time offset (trackers usually log UTC,
+# camera clocks usually local) is auto-aligned from the photos themselves.
+
+TRACKER_EXTS = (".gpx", ".tes", ".log")
+TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # prefer formats that carry a date
+TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
+TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
+
+
+def _parse_iso_time(s):
+    """ISO-8601 string -> naive datetime (wall-clock kept, tz dropped, not
+    converted: a UTC GPX is compared to local camera clocks via the offset
+    alignment, never by forcing a timezone)."""
+    s = (s or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=None) if dt.tzinfo else dt
+
+
+def parse_gpx_track(path: Path) -> list | None:
+    """[(datetime, lat, lon)] from GPX <trkpt> points that carry a <time>."""
+    try:
+        import xml.etree.ElementTree as ET
+        root = ET.parse(path).getroot()
+    except Exception:  # noqa: BLE001 - any broken/misleading file is 'no track'
+        return None
+    pts = []
+    for pt in root.iter():
+        if not pt.tag.endswith("trkpt"):
+            continue
+        lat = pt.get("lat")
+        lon = pt.get("lon")
+        if lat is None or lon is None:
+            continue
+        t = None
+        for ch in list(pt):
+            if ch.tag.endswith("time"):
+                t = _parse_iso_time(ch.text)
+                break
+        if t is None:
+            continue
+        try:
+            pts.append((t, float(lat), float(lon)))
+        except ValueError:
+            continue
+    pts.sort(key=lambda p: p[0])
+    return pts or None
+
+
+def parse_log_track(path: Path) -> list | None:
+    """Canon GP-E2 .LOG: NMEA $GPRMC sentences (UTC time + date + position)."""
+    try:
+        lines = path.read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    pts = []
+    for line in lines:
+        if not line.startswith("$GPRMC"):
+            continue
+        f = line.split(",")
+        if len(f) < 10 or f[2] != "A":
+            continue
+        t, d = f[1], f[9]
+        if len(t) < 6 or len(d) != 6:
+            continue
+        try:
+            hh, mm, ss = int(t[0:2]), int(t[2:4]), int(t[4:6])
+            dd, mo, yy = int(d[0:2]), int(d[2:4]), int(d[4:6])
+            lat = float(f[3]) / 100.0 * (1 if f[4] == "N" else -1)
+            lon = float(f[5]) / 100.0 * (1 if f[6] == "E" else -1)
+        except (ValueError, IndexError):
+            continue
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        try:
+            dt = datetime(2000 + yy, mo, dd, hh, mm, ss)
+        except ValueError:
+            continue
+        pts.append((dt, lat, lon))
+    pts.sort(key=lambda p: p[0])
+    return pts or None
+
+
+def parse_tes_track(path: Path) -> list | None:
+    """Holux .TES: 16-byte records. lat = int32LE@[6:10] / 1e7,
+    lon = int32LE@[10:14] / 1e7, time = uint16LE@[2:4] seconds-of-day.
+    The file carries NO date (inferred later); returns
+    [(seconds_of_day, lat, lon)] or None. The first record is a track-start
+    marker (byte0 == 0x03) and is skipped."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    n = len(data)
+    if n % 16 != 0 or n < 32:
+        return None
+    start = 16 if data[0] == 0x03 else 0
+    pts = []
+    prev = None
+    for i in range(start, n, 16):
+        r = data[i:i + 16]
+        secs = struct.unpack("<H", r[2:4])[0]
+        lat = struct.unpack("<i", r[6:10])[0] / 1e7
+        lon = struct.unpack("<i", r[10:14])[0] / 1e7
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            continue
+        if prev is not None and secs < prev and prev - secs > 30000:
+            secs += 65536          # unwrap the 16-bit counter across midnight
+        prev = secs
+        pts.append((secs, lat, lon))
+    if not pts or pts[-1][0] >= 86400:   # must fit one day to be matchable
+        return None
+    return pts
+
+
+def _tracker_nearest(times, target, tol):
+    """Index of the nearest time in the sorted `times` list within `tol`
+    seconds of `target`, else None."""
+    i = bisect.bisect_left(times, target)
+    best = None
+    for j in (i - 1, i):
+        if 0 <= j < len(times):
+            d = abs((times[j] - target).total_seconds())
+            if d <= tol and (best is None or d < best[0]):
+                best = (d, j)
+    return best[1] if best else None
+
+
+def _align_tracker_offset(times, photo_times, tol):
+    """Best constant offset (seconds) to ADD to photo times so the most fall
+    within `tol` of a track time. Steps of 15 minutes cover every timezone with
+    a residual inside `tol`; ties prefer the offset nearest zero (assumes the
+    same clock unless a different offset clearly fits better). Returns the
+    offset, or None when nothing aligns at any offset."""
+    times = sorted(times)
+    best = None
+    best_score = 0
+    for off in range(-14 * 3600, 14 * 3600 + 1, 900):
+        score = 0
+        for pt in photo_times:
+            if _tracker_nearest(times, pt + timedelta(seconds=off), tol) is not None:
+                score += 1
+        if score > best_score or (score == best_score and best is not None
+                                  and abs(off) < abs(best)):
+            best_score = score
+            best = off
+    if best_score == 0:
+        return None
+    res = []
+    for pt in photo_times:
+        t = pt + timedelta(seconds=best)
+        j = _tracker_nearest(times, t, tol)
+        if j is not None:
+            res.append((times[j] - t).total_seconds())
+    if res:
+        best += int(round(sum(res) / len(res)))
+    return best
+
+
+class _TrackerInfo:
+    """A parsed GPS track, aligned to the photos' clock, ready to geotag."""
+
+    __slots__ = ("folder", "path", "kind", "points", "times", "offset")
+
+    def __init__(self, folder: Path, path: Path, kind: str, points):
+        self.folder = folder              # resolved folder the tracker lives in
+        self.path = path
+        self.kind = kind                  # "gpx" | "log" | "tes"
+        self.points = sorted(points, key=lambda p: p[0])   # [(datetime, lat, lon)]
+        self.times = [p[0] for p in self.points]
+        self.offset = 0.0
+
+    def lookup(self, dt):
+        """(lat, lon) for a capture time, or None if outside the track."""
+        if dt is None or not self.times:
+            return None
+        j = _tracker_nearest(self.times, dt + timedelta(seconds=self.offset),
+                             TRACKER_TOL_SECONDS)
+        if j is None:
+            return None
+        return self.points[j][1], self.points[j][2]
+
+
+def build_tracker_registry(pending, meta_map):
+    """Auto-detect a GPS track file for the pending captures.
+
+    Returns (registry, notes): `registry` maps str(resolved photo folder) ->
+    _TrackerInfo for every capture folder that has a usable tracker (nearest
+    file wins; .gpx > .LOG > .TES). `notes` lists one human-readable line per
+    tracker found (used / why not). The Holux .TES carries no date, so its
+    recording date is inferred from the photos: it is skipped unless every
+    capture under the tracker's folder shares a single capture date.
+    """
+    folder_dts: dict[str, list] = defaultdict(list)
+    folder_files: dict[str, list] = defaultdict(list)
+    for cap in pending:
+        p = cap.primary()
+        folder = str(p.resolve().parent)
+        folder_files[folder].append(p)
+        meta = meta_map.get(str(p.resolve()), {})
+        if meta.get("datetime"):
+            folder_dts[folder].append(meta["datetime"])
+
+    # capture folder -> nearest tracker file (walk up, bounded)
+    folder_track: dict[str, Path] = {}
+    for folder in folder_files:
+        d = Path(folder)
+        found = None
+        for _ in range(TRACKER_SCAN_DEPTH):
+            found = None
+            found_prio = -1
+            try:
+                entries = sorted(d.iterdir())
+            except OSError:
+                entries = []
+            for cand in entries:
+                ext = cand.suffix.lower()
+                if cand.is_file() and ext in TRACKER_PRIORITY:
+                    prio = TRACKER_PRIORITY.index(ext)
+                    if found_prio == -1 or prio < found_prio:
+                        found, found_prio = cand, prio
+            if found is not None or d == d.parent:
+                break
+            d = d.parent
+        if found is not None:
+            folder_track[folder] = found
+
+    by_track: dict[str, list] = defaultdict(list)
+    for folder, tp in folder_track.items():
+        by_track[str(tp)].append(folder)
+
+    registry: dict[str, _TrackerInfo] = {}
+    notes: list[str] = []
+    for tp_str, folders in by_track.items():
+        tp = Path(tp_str)
+        kind = tp.suffix.lower()
+        domain_times = [dt for f in folders for dt in folder_dts.get(f, [])]
+        info: _TrackerInfo | None = None
+        if kind == ".gpx":
+            raw = parse_gpx_track(tp)
+            if raw:
+                info = _TrackerInfo(tp.resolve().parent, tp, "gpx", raw)
+        elif kind == ".log":
+            raw = parse_log_track(tp)
+            if raw:
+                info = _TrackerInfo(tp.resolve().parent, tp, "log", raw)
+        elif kind == ".tes":
+            raw = parse_tes_track(tp)
+            if raw:
+                dates = {dt.date() for dt in domain_times}
+                if len(dates) != 1:
+                    notes.append(
+                        f"track {tp.name}: photos span multiple dates - "
+                        "ambiguous, not used")
+                    continue
+                rec = next(iter(dates))
+                base = datetime(rec.year, rec.month, rec.day)
+                info = _TrackerInfo(
+                    tp.resolve().parent, tp, "tes",
+                    [(base + timedelta(seconds=s), la, lo)
+                     for (s, la, lo) in raw])
+        if info is None:
+            notes.append(f"track {tp.name}: no usable {kind[1:]} track data - "
+                         "not used")
+            continue
+        if not domain_times:
+            notes.append(f"track {tp.name}: photos have no capture time - "
+                         "not used")
+            continue
+        off = _align_tracker_offset(info.times, domain_times, TRACKER_TOL_SECONDS)
+        if off is None:
+            notes.append(f"track {tp.name}: no photo falls within "
+                         f"{TRACKER_TOL_SECONDS:g}s of any track point - "
+                         "not used")
+            continue
+        info.offset = off
+        n_match = 0
+        for f in folders:
+            for p in folder_files.get(f, []):
+                meta = meta_map.get(str(p.resolve()), {})
+                if meta.get("lat") is not None and meta.get("lon") is not None:
+                    continue
+                if meta.get("datetime") and info.lookup(meta["datetime"]) is not None:
+                    n_match += 1
+        for f in folders:
+            registry[f] = info
+        notes.append(f"track {tp.name} ({kind[1:]}): GPS for {n_match} "
+                     f"GPS-less photo(s)")
+    return registry, notes
 
 
 CHECKLIST_PATTERNS = ("*_observations.csv", "*checklist*.csv", "*ebird*.csv")
@@ -5158,6 +5479,10 @@ def main():
                          "one answer line on stdin (the viewer shows this as a "
                          "pause-and-ask dialog). A blank answer keeps the "
                          "--region default")
+    ap.add_argument("--no-tracker", action="store_true",
+                    help="do not auto-use a GPS track file (.gpx/.LOG/.TES) "
+                         "found in the photo folders as the GPS source for "
+                         "photos without a GPS tag")
     ap.add_argument("--no-checklist", action="store_true",
                     help="ignore optional eBird *_observations.csv exports "
                          "(both in photo folders and the centralized checklists dir)")
@@ -5807,6 +6132,17 @@ def main():
                     "exif", done, total, f"reading EXIF for {len(captures)} captures"))
             dir_gps = compute_dir_gps(meta_map)
 
+            # --- Phase 1.55: GPS track-file fallback (auto-detect) ---
+            # A .gpx/.LOG/.TES tracker in the photo folders geotags photos that
+            # have no GPS tag (region then resolves from coordinates instead of
+            # prompting / defaulting). Built here once, consulted per capture.
+            tracker_map: dict = {}
+            if not args.no_tracker:
+                tracker_map, tracker_notes = build_tracker_registry(
+                    pending, meta_map)
+                for note in tracker_notes:
+                    tui.plain_line(note)
+
             # --- Phase 1.6: no-GPS region override (one question per run) ---
             # Photos with no usable GPS resolve to --region (default DE). In TUI
             # mode, ask once for the country/region they were taken in instead
@@ -5819,7 +6155,7 @@ def main():
                     if resolve_location(
                         cap.primary(),
                         meta_map.get(str(cap.primary().resolve()), {}),
-                        dir_gps)[2] == "none")
+                        dir_gps, tracker_map)[2] == "none")
                 if no_gps:
                     valid = sorted(set(db.regions()) | set(REGION_BBOXES)
                                    | set(REGION_POOLS))
@@ -5949,7 +6285,8 @@ def main():
                     # location: embedded GPS -> folder-mean GPS -> --region
                     tui.set(stage="region", message="resolving region/month")
                     meta = meta_map.get(str(primary.resolve()), {})
-                    lat, lon, gps_src = resolve_location(primary, meta, dir_gps)
+                    lat, lon, gps_src = resolve_location(primary, meta, dir_gps,
+                                                         tracker_map)
                     if region_override is not None and gps_src == "none":
                         # user supplied a region for the GPS-less photos this run
                         region = region_override

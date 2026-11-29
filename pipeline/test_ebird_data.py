@@ -15,7 +15,8 @@ Pins the contracts --download and --update rely on:
 import io
 import sys
 import tempfile
-from datetime import date
+import struct
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -418,6 +419,152 @@ def run():
               f"target_date={got.get('target_date')!r}")
     finally:
         ebird_data._download_country = old_country
+
+    print("\n== F0: GPS track file fallback (.gpx / .LOG / .TES) ==")
+
+    def _mk_tes(path, points):
+        def rec(s, la, lo):
+            return (bytes([0x00, 0x00]) + struct.pack("<H", s) + b"\xfa\x6a"
+                    + struct.pack("<i", int(la * 1e7))
+                    + struct.pack("<i", int(lo * 1e7)) + bytes([0x0f, 0x00]))
+        s, la, lo = points[0]
+        data = (bytes([0x03, 0x00]) + struct.pack("<H", s) + b"\xfa\x6a"
+                + struct.pack("<i", int(la * 1e7))
+                + struct.pack("<i", int(lo * 1e7)) + bytes([0x0f, 0x00]))
+        for s, la, lo in points:
+            data += rec(s, la, lo)
+        path.write_bytes(data)
+
+    def _mk_cap(folder, base):
+        c = birdid.Capture(base, folder)
+        f = folder / (base + ".jpg")
+        c.files = [f]
+        return c, f
+
+    base_day = datetime(2026, 5, 1)
+    tpts = [(36000 + i * 5, 1.3 + i * 1e-6, 103.81 + i * 1e-6)
+            for i in range(100)]           # 10:00:00 .. 10:08:15, ~5s apart
+
+    # --- TES decode ---
+    f0 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
+    _mk_tes(f0 / "05_48_04.TES", tpts)
+    raw = birdid.parse_tes_track(f0 / "05_48_04.TES")
+    check("parse_tes_track decodes Holux 16-byte records",
+          raw is not None and len(raw) == 100
+          and raw[0] == (36000, 1.3, 103.81), f"{raw and len(raw)}")
+    check("TES start marker (0x03) record skipped, seconds kept",
+          raw[0][0] == 36000 and abs(raw[0][1] - 1.3) < 1e-9
+          and abs(raw[0][2] - 103.81) < 1e-9)
+
+    # --- TES: single-date folder -> used as GPS source ---
+    caps, meta = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(f0, f"IMG_{i:04d}")
+        caps.append(c)
+        meta[str(ph.resolve())] = {"lat": None, "lon": None,
+                                   "datetime": base_day + timedelta(hours=10,
+                                                                   minutes=i * 10)}
+    reg, notes = birdid.build_tracker_registry(caps, meta)
+    info = reg.get(str(f0.resolve()))
+    check("TES used when folder photos share one date",
+          info is not None and info.kind == "tes", f"{notes}")
+    lat, lon, src = birdid.resolve_location(
+        caps[0].primary(), meta[str(caps[0].primary().resolve())], {}, reg)
+    check("resolve_location returns tracker source + coords",
+          src == "tracker" and abs(lat - 1.3) < 1e-4 and abs(lon - 103.81) < 1e-4,
+          f"{src} {lat} {lon}")
+    _, _, src2 = birdid.resolve_location(
+        caps[2].primary(), meta[str(caps[2].primary().resolve())], {}, reg)
+    check("photo outside the track window stays GPS-less",
+          src2 == "none", src2)
+    # embedded GPS and folder-mean keep their existing priority over the tracker
+    m = {"lat": 1.25, "lon": 103.9, "datetime": base_day + timedelta(hours=10)}
+    lat, lon, src = birdid.resolve_location(caps[0].primary(), m, {}, reg)
+    check("embedded GPS still wins over the tracker",
+          src == "embedded" and lat == 1.25 and lon == 103.9)
+    lat, lon, src = birdid.resolve_location(
+        caps[0].primary(), meta[str(caps[0].primary().resolve())],
+        {f0.resolve(): (1.5, 103.5)}, reg)
+    check("folder-mean GPS still wins over the tracker",
+          src == "folder-mean" and lat == 1.5 and lon == 103.5)
+
+    # --- TES: multi-date folder is ambiguous -> skipped ---
+    f1 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
+    _mk_tes(f1 / "05_48_04.TES", tpts)
+    caps1, meta1 = [], {}
+    for i, day in enumerate([base_day, base_day + timedelta(days=1)]):
+        c, ph = _mk_cap(f1, f"IMG_{i:04d}")
+        caps1.append(c)
+        meta1[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": day + timedelta(hours=10)}
+    reg1, notes1 = birdid.build_tracker_registry(caps1, meta1)
+    check("TES with multi-date photos is skipped as ambiguous",
+          reg1.get(str(f1.resolve())) is None
+          and any("ambiguous" in n for n in notes1), f"{notes1}")
+
+    # --- LOG (Canon GP-E2 NMEA): full dates + UTC->local offset ---
+    f2 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
+    log_lines = ["@CanonGPS/ver1.0/wgs-84/Canon EOS 5D Mark IV/0078\r\n"]
+    for i in range(10):                    # 07:24:49 UTC .. +30s steps, 2019-09-29
+        t = 7 * 3600 + 24 * 60 + 49 + i * 30
+        hh, mm, ss = t // 3600, (t % 3600) // 60, t % 60
+        log_lines.append(
+            f"$GPRMC,{hh:02d}{mm:02d}{ss:02d}.000,A,4736.8319,N,1209.3906,E,"
+            f",,290919,,,A*66\r\n")
+    (f2 / "19092900.LOG").write_text("".join(log_lines), encoding="utf-8")
+    log_pts = birdid.parse_log_track(f2 / "19092900.LOG")
+    check("parse_log_track reads $GPRMC date + time + position",
+          log_pts is not None and len(log_pts) == 10
+          and log_pts[0][0] == datetime(2019, 9, 29, 7, 24, 49)
+          and abs(log_pts[0][1] - 47.368319) < 1e-5
+          and abs(log_pts[0][2] - 12.093906) < 1e-5,
+          f"{log_pts and log_pts[0]}")
+    caps2, meta2 = [], {}
+    for i in range(3):                     # camera clock = tracker + 2h (local)
+        c, ph = _mk_cap(f2, f"IMG_{i:04d}")
+        caps2.append(c)
+        meta2[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": datetime(2019, 9, 29, 9, 25, 0)
+                                    + timedelta(minutes=i * 30)}
+    reg2, notes2 = birdid.build_tracker_registry(caps2, meta2)
+    info2 = reg2.get(str(f2.resolve()))
+    check("LOG tracker found and auto-aligned to the camera clock",
+          info2 is not None and info2.kind == "log"
+          and -7800 < info2.offset < -6000, f"{notes2} offset={getattr(info2, 'offset', None)}")
+    lat, lon, src = birdid.resolve_location(
+        caps2[0].primary(), meta2[str(caps2[0].primary().resolve())], {}, reg2)
+    check("LOG geotags a local-time photo via the UTC offset",
+          src == "tracker" and abs(lat - 47.368) < 1e-3
+          and abs(lon - 12.094) < 1e-3, f"{src} {lat} {lon}")
+
+    # --- GPX parse + precedence over .TES in the same folder ---
+    f3 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
+    gpx = f3 / "track.gpx"
+    gpx.write_text(
+        '<?xml version="1.0"?>'
+        '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+        '<trk><trkseg>'
+        '<trkpt lat="1.30" lon="103.81">'
+        '<time>2026-05-01T10:00:00Z</time></trkpt>'
+        '<trkpt lat="1.31" lon="103.82">'
+        '<time>2026-05-01T10:05:00Z</time></trkpt>'
+        '</trkseg></trk></gpx>')
+    gpx_pts = birdid.parse_gpx_track(gpx)
+    check("parse_gpx_track reads trkpt time + position",
+          gpx_pts is not None and len(gpx_pts) == 2
+          and gpx_pts[0][0] == datetime(2026, 5, 1, 10, 0), f"{gpx_pts}")
+    _mk_tes(f3 / "05_48_04.TES", tpts)     # both formats in one folder
+    caps3, meta3 = [], {}
+    for i in range(2):
+        c, ph = _mk_cap(f3, f"IMG_{i:04d}")
+        caps3.append(c)
+        meta3[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                   minutes=i * 5)}
+    reg3, _ = birdid.build_tracker_registry(caps3, meta3)
+    check(".gpx is preferred over .TES in the same folder",
+          reg3[str(f3.resolve())].kind == "gpx",
+          reg3[str(f3.resolve())].kind)
 
     print("\n============================================")
     if FAILURES:
