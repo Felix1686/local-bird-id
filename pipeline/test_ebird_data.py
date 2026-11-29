@@ -12,6 +12,7 @@ Pins the contracts --download and --update rely on:
   * sampling-date math + the in-progress-year fallback
   * the 12-char month mask and the region-table header shape
 """
+import io
 import sys
 import tempfile
 from datetime import date
@@ -46,6 +47,39 @@ def run():
           and "US" in countries, f"n={len(countries)}")
     check("country names parsed",
           countries["DE"] == "Germany" and countries["SG"] == "Singapore")
+
+    print("\n== E0: --region-prompt GUI protocol ==")
+
+    def run_prompt(answer: str):
+        """Feed `answer` on stdin, capture stdout, return (result, stdout)."""
+        old_in, old_out = sys.stdin, sys.stdout
+        try:
+            sys.stdin = io.StringIO(answer + "\n")
+            out = io.StringIO()
+            sys.stdout = out
+            result = birdid.ask_region_prompt_stdin(3, "DE", ["DE", "SG", "TH"])
+            return result, out.getvalue()
+        finally:
+            sys.stdin, sys.stdout = old_in, old_out
+
+    result, out = run_prompt("SG")
+    check("ask emits a birdid-ask-region: JSON line",
+          out.startswith("birdid-ask-region: "), out[:80])
+    import json as _json
+    try:
+        payload = _json.loads(out.split("birdid-ask-region: ", 1)[1].splitlines()[0])
+        check("ask JSON carries count/default/valid",
+              payload.get("count") == 3 and payload.get("default") == "DE"
+              and payload.get("valid") == ["DE", "SG", "TH"], str(payload))
+    except Exception as e:  # noqa: BLE001
+        check("ask JSON carries count/default/valid", False, str(e))
+    check("valid answer -> region override", result == "SG", repr(result))
+    result, _ = run_prompt("")
+    check("blank answer -> keep default (None)", result is None, repr(result))
+    result, out = run_prompt("xx")
+    check("invalid answer -> None, keeps default",
+          result is None and "unknown region code 'XX'" in out
+          and "using default 'DE'" in out, repr(out[-120:]))
 
     print("\n== E1: country -> continent/subcontinent resolution ==")
     c2c = ebird_data.country_continent_map()

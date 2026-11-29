@@ -4965,6 +4965,37 @@ def ask_region_override(tui, count: int, default: str,
                        f"{', '.join(valid)}")
 
 
+def ask_region_prompt_stdin(count: int, default: str,
+                            valid: list[str]) -> str | None:
+    """GUI protocol (non-TUI): ask once for the region of `count` GPS-less
+    photos by printing a machine-readable question and waiting for ONE answer
+    line on stdin.
+
+    Emits ``birdid-ask-region: <json>`` (fields: count, default, valid) on
+    stdout, flushed, then blocks on stdin. Returns an upper-cased valid region
+    code, or None for a blank line (keep the default) / EOF / an invalid code
+    (an error line is printed and the default is kept rather than looping).
+    The viewer shows the question as a pause-and-ask dialog and writes the
+    answer back on stdin — the GUI pendant of ``ask_region_override``.
+    """
+    payload = {"count": count, "default": default, "valid": valid}
+    print(f"birdid-ask-region: {json.dumps(payload)}", flush=True)
+    try:
+        line = sys.stdin.readline()
+    except (KeyboardInterrupt, EOFError):
+        return None
+    if not line:
+        return None
+    ans = line.strip().upper()
+    if not ans:
+        return None
+    if ans in valid:
+        return ans
+    print(f"birdid: unknown region code '{ans}' - choose from: "
+          f"{', '.join(valid)} (using default '{default}')", flush=True)
+    return None
+
+
 def ask_no_data_choice(tui, region: str) -> str:
     """Decide how to handle photos in a region with no downloaded eBird data.
 
@@ -5120,6 +5151,13 @@ def main():
                          "have no country seed and fall back to their EUROPE/SEA "
                          "pool. In TUI mode a GPS-less run asks once for the "
                          "region instead of silently using this default")
+    ap.add_argument("--region-prompt", action="store_true",
+                    help="non-TUI GUI protocol: when photos have no GPS and "
+                         "--region was not given, print a machine-readable "
+                         "'birdid-ask-region:' question on stdout and wait for "
+                         "one answer line on stdin (the viewer shows this as a "
+                         "pause-and-ask dialog). A blank answer keeps the "
+                         "--region default")
     ap.add_argument("--no-checklist", action="store_true",
                     help="ignore optional eBird *_observations.csv exports "
                          "(both in photo folders and the centralized checklists dir)")
@@ -5785,8 +5823,15 @@ def main():
                 if no_gps:
                     valid = sorted(set(db.regions()) | set(REGION_BBOXES)
                                    | set(REGION_POOLS))
-                    region_override = ask_region_override(tui, no_gps,
-                                                          args.region, valid)
+                    if tui.enabled:
+                        region_override = ask_region_override(tui, no_gps,
+                                                              args.region, valid)
+                    elif getattr(args, "region_prompt", False):
+                        # GUI protocol: pause and ask instead of silently using
+                        # the default (the viewer reads the question on stdout,
+                        # shows its country dialog, writes the answer on stdin).
+                        region_override = ask_region_prompt_stdin(
+                            no_gps, args.region, valid)
                     if region_override:
                         tui.plain_line(f"using region override '{region_override}' "
                                        f"for GPS-less photos.")
