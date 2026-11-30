@@ -422,17 +422,16 @@ def run():
 
     print("\n== F0: GPS track file fallback (.gpx / .LOG / .TES) ==")
 
-    def _mk_tes(path, points):
-        def rec(s, la, lo):
-            return (bytes([0x00, 0x00]) + struct.pack("<H", s) + b"\xfa\x6a"
-                    + struct.pack("<i", int(la * 1e7))
-                    + struct.pack("<i", int(lo * 1e7)) + bytes([0x0f, 0x00]))
-        s, la, lo = points[0]
-        data = (bytes([0x03, 0x00]) + struct.pack("<H", s) + b"\xfa\x6a"
-                + struct.pack("<i", int(la * 1e7))
-                + struct.pack("<i", int(lo * 1e7)) + bytes([0x0f, 0x00]))
-        for s, la, lo in points:
-            data += rec(s, la, lo)
+    def _pack_tes_dt(t):
+        return (((t.year - 2000) << 26) | (t.month << 22) | (t.day << 17)
+                | (t.hour << 12) | (t.minute << 6) | t.second)
+
+    def _mk_tes(path, points):              # points = [(datetime, lat, lon)]
+        data = b""
+        for i, (t, la, lo) in enumerate(points):
+            flags = 0x03 if i == 0 else 0x00   # first record = segment-start
+            data += struct.pack("<HIiih", flags, _pack_tes_dt(t),
+                                int(round(la * 1e7)), int(round(lo * 1e7)), 15)
         path.write_bytes(data)
 
     def _mk_cap(folder, base):
@@ -442,21 +441,25 @@ def run():
         return c, f
 
     base_day = datetime(2026, 5, 1)
-    tpts = [(36000 + i * 5, 1.3 + i * 1e-6, 103.81 + i * 1e-6)
+    tpts = [(base_day + timedelta(hours=10, seconds=i * 5),
+             1.3 + i * 1e-6, 103.81 + i * 1e-6)
             for i in range(100)]           # 10:00:00 .. 10:08:15, ~5s apart
 
-    # --- TES decode ---
+    # --- TES decode: the full date is bit-packed into each record ---
     f0 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
     _mk_tes(f0 / "05_48_04.TES", tpts)
     raw = birdid.parse_tes_track(f0 / "05_48_04.TES")
-    check("parse_tes_track decodes Holux 16-byte records",
+    check("parse_tes_track decodes the bit-packed date from the file",
           raw is not None and len(raw) == 100
-          and raw[0] == (36000, 1.3, 103.81), f"{raw and len(raw)}")
-    check("TES start marker (0x03) record skipped, seconds kept",
-          raw[0][0] == 36000 and abs(raw[0][1] - 1.3) < 1e-9
-          and abs(raw[0][2] - 103.81) < 1e-9)
+          and raw[0][0] == datetime(2026, 5, 1, 10, 0, 0)
+          and raw[-1][0] == datetime(2026, 5, 1, 10, 8, 15)
+          and abs(raw[0][1] - 1.3) < 1e-9 and abs(raw[0][2] - 103.81) < 1e-9,
+          f"{raw and (len(raw), raw[0][0] if raw else None)}")
+    check("first record (segment-start flag) is a real point, not skipped",
+          raw is not None and len(raw) == 100
+          and raw[0][0] == datetime(2026, 5, 1, 10, 0, 0))
 
-    # --- TES: single-date folder -> used as GPS source ---
+    # --- TES: dated by the file -> used as GPS source in its folder ---
     caps, meta = [], {}
     for i in range(3):
         c, ph = _mk_cap(f0, f"IMG_{i:04d}")
@@ -466,7 +469,7 @@ def run():
                                                                    minutes=i * 10)}
     reg, notes = birdid.build_tracker_registry(caps, meta)
     info = reg.get(str(f0.resolve()))
-    check("TES used when folder photos share one date",
+    check("TES used when its file date matches the photos",
           info is not None and info.kind == "tes", f"{notes}")
     lat, lon, src = birdid.resolve_location(
         caps[0].primary(), meta[str(caps[0].primary().resolve())], {}, reg)
@@ -488,19 +491,23 @@ def run():
     check("folder-mean GPS still wins over the tracker",
           src == "folder-mean" and lat == 1.5 and lon == 103.5)
 
-    # --- TES: multi-date folder is ambiguous -> skipped ---
+    # --- TES: the date comes from the file, so a tracker from a different
+    #         day is NOT re-dated to match the photos (no inference) ---
     f1 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))
-    _mk_tes(f1 / "05_48_04.TES", tpts)
+    _mk_tes(f1 / "05_48_04.TES",
+            [(datetime(2026, 5, 1, 9, 0, 0) + timedelta(seconds=i * 5),
+              1.3 + i * 1e-6, 103.81 + i * 1e-6) for i in range(100)])
     caps1, meta1 = [], {}
-    for i, day in enumerate([base_day, base_day + timedelta(days=1)]):
+    for i in range(2):                     # photos the NEXT day, same clock times
         c, ph = _mk_cap(f1, f"IMG_{i:04d}")
         caps1.append(c)
         meta1[str(ph.resolve())] = {"lat": None, "lon": None,
-                                    "datetime": day + timedelta(hours=10)}
+                                    "datetime": datetime(2026, 5, 2, 9, 0, 0)
+                                    + timedelta(seconds=i * 5)}
     reg1, notes1 = birdid.build_tracker_registry(caps1, meta1)
-    check("TES with multi-date photos is skipped as ambiguous",
+    check("TES dated differently from the photos is not used (no inference)",
           reg1.get(str(f1.resolve())) is None
-          and any("ambiguous" in n for n in notes1), f"{notes1}")
+          and any("not used" in n for n in notes1), f"{notes1}")
 
     # --- LOG (Canon GP-E2 NMEA): full dates + UTC->local offset ---
     f2 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))

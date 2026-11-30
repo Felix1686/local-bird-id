@@ -883,14 +883,13 @@ def folder_date(path: Path) -> datetime | None:
 # anything writes .gpx. When photos carry no GPS tag, the track is used as the
 # GPS source by matching each photo's capture time to the nearest track point
 # (so the region resolves from coordinates instead of silently falling back).
-# .gpx/.LOG carry full timestamps. The Holux .TES stores only time-of-day, so
-# its recording DATE is inferred from the photos: it is used only when every
-# photo under the tracker's folder shares a single capture date (otherwise it
-# is skipped as ambiguous). A constant time offset (trackers usually log UTC,
-# camera clocks usually local) is auto-aligned from the photos themselves.
+# All three formats carry a full date+time in every point (.TES packs a 32-bit
+# datetime per record), so matching is purely by absolute time. A constant
+# time offset (trackers usually log UTC, camera clocks usually local) is
+# auto-aligned from the photos themselves.
 
 TRACKER_EXTS = (".gpx", ".tes", ".log")
-TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # prefer formats that carry a date
+TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # plain preference order
 TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
 TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
 
@@ -974,34 +973,42 @@ def parse_log_track(path: Path) -> list | None:
 
 
 def parse_tes_track(path: Path) -> list | None:
-    """Holux .TES: 16-byte records. lat = int32LE@[6:10] / 1e7,
-    lon = int32LE@[10:14] / 1e7, time = uint16LE@[2:4] seconds-of-day.
-    The file carries NO date (inferred later); returns
-    [(seconds_of_day, lat, lon)] or None. The first record is a track-start
-    marker (byte0 == 0x03) and is skipped."""
+    """Holux .TES: 16-byte records, each one a full track point.
+       flags u16 | dt u32 | lat i32/1e7 | lon i32/1e7 | alt i16.
+       `dt` is a bit-packed absolute timestamp (sec 6b, min 6b, hour 5b,
+       day 5b, month 4b, year 6b + 2000), so the recording DATE is stored in
+       the file itself — no inference from the photos is needed. Every record
+       is a real point: the first one just carries the segment-start flag
+       (0x03) and is NOT a header to skip.
+       Returns [(datetime, lat, lon)] or None."""
     try:
         data = path.read_bytes()
     except OSError:
         return None
     n = len(data)
-    if n % 16 != 0 or n < 32:
+    if n % 16 != 0 or n < 16:
         return None
-    start = 16 if data[0] == 0x03 else 0
     pts = []
-    prev = None
-    for i in range(start, n, 16):
-        r = data[i:i + 16]
-        secs = struct.unpack("<H", r[2:4])[0]
-        lat = struct.unpack("<i", r[6:10])[0] / 1e7
-        lon = struct.unpack("<i", r[10:14])[0] / 1e7
-        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+    for i in range(0, n, 16):
+        _flags, dt, lat, lon, _alt = struct.unpack("<HIiih", data[i:i + 16])
+        sec = dt & 0x3F
+        mn = (dt >> 6) & 0x3F
+        hour = (dt >> 12) & 0x1F
+        day = (dt >> 17) & 0x1F
+        month = (dt >> 22) & 0x0F
+        year = 2000 + ((dt >> 26) & 0x3F)
+        try:
+            t = datetime(year, month, day, hour, mn, sec)
+        except ValueError:
             continue
-        if prev is not None and secs < prev and prev - secs > 30000:
-            secs += 65536          # unwrap the 16-bit counter across midnight
-        prev = secs
-        pts.append((secs, lat, lon))
-    if not pts or pts[-1][0] >= 86400:   # must fit one day to be matchable
+        la = lat / 1e7
+        lo = lon / 1e7
+        if not (-90 <= la <= 90 and -180 <= lo <= 180):
+            continue
+        pts.append((t, la, lo))
+    if not pts:
         return None
+    pts.sort(key=lambda p: p[0])
     return pts
 
 
@@ -1079,9 +1086,9 @@ def build_tracker_registry(pending, meta_map):
     Returns (registry, notes): `registry` maps str(resolved photo folder) ->
     _TrackerInfo for every capture folder that has a usable tracker (nearest
     file wins; .gpx > .LOG > .TES). `notes` lists one human-readable line per
-    tracker found (used / why not). The Holux .TES carries no date, so its
-    recording date is inferred from the photos: it is skipped unless every
-    capture under the tracker's folder shares a single capture date.
+    tracker found (used / why not). All three formats carry full date+time in
+    every point (.TES packs a 32-bit datetime per record), so matching is
+    purely by time plus the auto-aligned clock offset.
     """
     folder_dts: dict[str, list] = defaultdict(list)
     folder_files: dict[str, list] = defaultdict(list)
@@ -1127,30 +1134,14 @@ def build_tracker_registry(pending, meta_map):
         tp = Path(tp_str)
         kind = tp.suffix.lower()
         domain_times = [dt for f in folders for dt in folder_dts.get(f, [])]
+        parsers = {".gpx": parse_gpx_track, ".log": parse_log_track,
+                   ".tes": parse_tes_track}
+        parser = parsers.get(kind)
         info: _TrackerInfo | None = None
-        if kind == ".gpx":
-            raw = parse_gpx_track(tp)
+        if parser:
+            raw = parser(tp)
             if raw:
-                info = _TrackerInfo(tp.resolve().parent, tp, "gpx", raw)
-        elif kind == ".log":
-            raw = parse_log_track(tp)
-            if raw:
-                info = _TrackerInfo(tp.resolve().parent, tp, "log", raw)
-        elif kind == ".tes":
-            raw = parse_tes_track(tp)
-            if raw:
-                dates = {dt.date() for dt in domain_times}
-                if len(dates) != 1:
-                    notes.append(
-                        f"track {tp.name}: photos span multiple dates - "
-                        "ambiguous, not used")
-                    continue
-                rec = next(iter(dates))
-                base = datetime(rec.year, rec.month, rec.day)
-                info = _TrackerInfo(
-                    tp.resolve().parent, tp, "tes",
-                    [(base + timedelta(seconds=s), la, lo)
-                     for (s, la, lo) in raw])
+                info = _TrackerInfo(tp.resolve().parent, tp, kind[1:], raw)
         if info is None:
             notes.append(f"track {tp.name}: no usable {kind[1:]} track data - "
                          "not used")
