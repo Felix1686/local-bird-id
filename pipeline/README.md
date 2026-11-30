@@ -32,6 +32,7 @@ birdid /path/to/photos --burst    # combine a rapid series of shots of the same
 birdid --list-candidates          # inspect the region/month tables
 birdid --doctor                   # launcher self-diagnostics (run this whenever a
                                   # run ends in a confusing bash syntax error)
+birdid --version                  # show the pipeline version (release + git commit)
 birdid --list                     # what's available to download
 birdid --list downloadable        # every eBird country (offline reference)
 birdid --api [<key>]              # store / show the eBird API key

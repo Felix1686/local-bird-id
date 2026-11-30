@@ -42,6 +42,8 @@
 #   birdid --list-candidates           # inspect the region/month tables
 #   birdid --doctor                    # launcher self-diagnostics (run whenever
 #                                      # a run ends in a confusing bash error)
+#   birdid --version                   # show the pipeline version (release + git
+#                                      # commit) and exit
 #
 # Exit codes:
 #   0  success (or nothing to do)
@@ -228,6 +230,7 @@ if [ "$#" -eq 0 ]; then
     say "                                     (no int8 ONNX fast path)"
     say "  birdid --list-candidates           inspect the region/month tables"
     say "  birdid --doctor                    check the launcher's own health"
+    say "  birdid --version                   show the pipeline version and exit"
     say ""
     say "run 'birdid --help' for all options"
     exit 2
@@ -246,7 +249,7 @@ MGMT=0
 OFFLINE=0
 for a in "$@"; do
     case "$a" in
-        -d|--download|-u|--update|--list|--api|--initialize|--download-backends|--download-detector|--cache|--list-candidates|--doctor|-h|--help)
+        -d|--download|-u|--update|--list|--api|--initialize|--download-backends|--download-detector|--cache|--list-candidates|--doctor|-h|--help|--version)
             MGMT=1 ;;
         --download=*|--update=*|--list=*|--api=*|--initialize=*) MGMT=1 ;;
     esac

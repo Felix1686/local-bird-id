@@ -50,6 +50,7 @@ Data management (see pipeline/ebird_data.py):
                                        (--api clear removes it)
   birdid.py --status                   machine-readable JSON snapshot of the
                                        install + data state (no network)
+  birdid.py --version                  show the pipeline version and exit
   birdid.py --initialize               one-time: download taxonomy + BioCLIP 2
                                        backends + the int8 ONNX image encoder
                                        so everything works offline
@@ -125,7 +126,39 @@ from ebird_data import (COARSE_LABELS, TAXONOMY_2023, TAXONOMY_2026,
 DEFAULT_DATA_DIR = (os.environ.get("BIRDID_DATA_DIR")
                     or str(Path(__file__).resolve().parent.parent / "ebird"))
 DEFAULT_REGION = "DE"
-PIPELINE_VERSION = "1"
+
+# The pipeline's own release version. This is the user-facing version number
+# (`birdid --version`, `--status`'s "version") AND the provenance marker written
+# into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
+# a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
+# release; a sidecar that carries an older value was written by an older birdid.
+PIPELINE_VERSION = "1.0.0"
+
+
+def _git_commit_short() -> str | None:
+    """Short SHA of the checkout running this file, or None outside a git repo.
+
+    The repo root is the parent of pipeline/ (the launcher's --doctor uses the
+    same layout). Never raises: a packaged/installed copy without a .git is the
+    normal case and just yields None.
+    """
+    try:
+        repo = Path(__file__).resolve().parent.parent
+        out = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=2)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:  # noqa: BLE001 - no git / no repo is not an error
+        pass
+    return None
+
+
+def _pipeline_version_string() -> str:
+    """`--version` text: 'local-bird-id 1.0.0 (commit <sha>)' when in git."""
+    commit = _git_commit_short()
+    base = f"local-bird-id {PIPELINE_VERSION}"
+    return f"{base} (commit {commit})" if commit else base
 
 
 def _default_cache_dir() -> Path:
@@ -2139,6 +2172,7 @@ def run_status(data_dir: Path, cache_dir: Path, checklists_dir: Path):
 
     doc = {
         "version": PIPELINE_VERSION,
+        "commit": _git_commit_short(),
         "data_dir": str(data_dir),
         "cache_dir": str(cache_dir),
         "checklists_dir": str(checklists_dir),
@@ -5477,6 +5511,8 @@ def _consolidate_duplicate_sidecars(root: Path) -> int:
 def main():
     ap = argparse.ArgumentParser(
         description="Offline bird-photo identification (BioCLIP 2, single XMP sidecar per capture).")
+    ap.add_argument("--version", action="version", version=_pipeline_version_string(),
+                    help="show the pipeline version (release + git commit) and exit")
     ap.add_argument("folder", nargs="?", default=None, help="folder (recursive) of photos to scan")
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR,
                     help="dir containing eBird data (regions/, regions_generated/, "

@@ -607,6 +607,7 @@ pipeline/birdid ~/Pictures/birds --dry-run  # plan only
 pipeline/birdid --list-candidates           # inspect region/month tables
 pipeline/birdid --doctor                    # launcher self-diagnostics (if a run
                                             # ever ends in a confusing bash error)
+pipeline/birdid --version                   # show the pipeline version + git commit
 ```
 
 ## Photo folder structure
