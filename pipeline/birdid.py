@@ -908,31 +908,42 @@ def _parse_iso_time(s):
 
 
 def parse_gpx_track(path: Path) -> list | None:
-    """[(datetime, lat, lon)] from GPX <trkpt> points that carry a <time>."""
+    """[(datetime, lat, lon)] from GPX <trkpt> points that carry a <time>.
+
+    Streams with ET.iterparse and clears each <trkpt> as it is consumed, so a
+    long multi-thousand-point track never materialises as a full XML tree in
+    memory (the old ElementTree.parse held the whole document: a 100k-point
+    GPX spiked ~109 MB)."""
     try:
         import xml.etree.ElementTree as ET
-        root = ET.parse(path).getroot()
-    except Exception:  # noqa: BLE001 - any broken/misleading file is 'no track'
+        context = ET.iterparse(path, events=("end",))
+        pts = []
+        for _event, elem in context:
+            tag = elem.tag.rsplit("}", 1)[-1]   # strip {namespace} prefix
+            if tag != "trkpt":
+                # Never clear anything else: a leaf (e.g. <time>) is still
+                # needed by its parent trkpt, and the root must not be cleared
+                # while iterating. Only the trkpt subtree is freed below, which
+                # removes its children anyway.
+                continue
+            lat = elem.get("lat")
+            lon = elem.get("lon")
+            if lat is None or lon is None:
+                elem.clear()
+                continue
+            t = None
+            for ch in elem:
+                if ch.tag.endswith("time"):
+                    t = _parse_iso_time(ch.text)
+                    break
+            if t is not None:
+                try:
+                    pts.append((t, float(lat), float(lon)))
+                except ValueError:
+                    pass
+            elem.clear()          # free the point's subtree before the next
+    except Exception:             # noqa: BLE001 - any broken/misleading file is 'no track'
         return None
-    pts = []
-    for pt in root.iter():
-        if not pt.tag.endswith("trkpt"):
-            continue
-        lat = pt.get("lat")
-        lon = pt.get("lon")
-        if lat is None or lon is None:
-            continue
-        t = None
-        for ch in list(pt):
-            if ch.tag.endswith("time"):
-                t = _parse_iso_time(ch.text)
-                break
-        if t is None:
-            continue
-        try:
-            pts.append((t, float(lat), float(lon)))
-        except ValueError:
-            continue
     pts.sort(key=lambda p: p[0])
     return pts or None
 
