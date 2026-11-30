@@ -523,8 +523,8 @@ def run():
     check("parse_log_track reads $GPRMC date + time + position",
           log_pts is not None and len(log_pts) == 10
           and log_pts[0][0] == datetime(2019, 9, 29, 7, 24, 49)
-          and abs(log_pts[0][1] - 47.368319) < 1e-5
-          and abs(log_pts[0][2] - 12.093906) < 1e-5,
+          and abs(log_pts[0][1] - 47.613865) < 1e-5
+          and abs(log_pts[0][2] - 12.156510) < 1e-5,
           f"{log_pts and log_pts[0]}")
     caps2, meta2 = [], {}
     for i in range(3):                     # camera clock = tracker + 2h (local)
@@ -541,8 +541,8 @@ def run():
     lat, lon, src = birdid.resolve_location(
         caps2[0].primary(), meta2[str(caps2[0].primary().resolve())], {}, reg2)
     check("LOG geotags a local-time photo via the UTC offset",
-          src == "tracker" and abs(lat - 47.368) < 1e-3
-          and abs(lon - 12.094) < 1e-3, f"{src} {lat} {lon}")
+          src == "tracker" and abs(lat - 47.6139) < 1e-3
+          and abs(lon - 12.1565) < 1e-3, f"{src} {lat} {lon}")
 
     # --- GPX parse + precedence over .TES in the same folder ---
     f3 = Path(tempfile.mkdtemp(prefix="birdid_f0_"))

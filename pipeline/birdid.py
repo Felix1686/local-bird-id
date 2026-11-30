@@ -888,7 +888,6 @@ def folder_date(path: Path) -> datetime | None:
 # time offset (trackers usually log UTC, camera clocks usually local) is
 # auto-aligned from the photos themselves.
 
-TRACKER_EXTS = (".gpx", ".tes", ".log")
 TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # plain preference order
 TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
 TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
@@ -938,15 +937,31 @@ def parse_gpx_track(path: Path) -> list | None:
     return pts or None
 
 
+def _nmea_degmin(v: float) -> float | None:
+    """NMEA ddmm.mmmm (or dddmm.mmmm) -> decimal degrees, or None if invalid.
+
+    NMEA latitudes/longitudes are 'degrees * 100 + minutes' (e.g. 4736.8319 =
+    47 degrees 36.8319 minutes = 47.613865), NOT decimal degrees - a naive
+    float()/100 treats the whole value as degrees and is off by the minute
+    term (up to ~0.5 degree ~55 km near the equator, ~27 km at German
+    latitudes)."""
+    deg = int(v / 100)
+    minutes = v - deg * 100
+    if not (0 <= minutes < 60):
+        return None
+    return deg + minutes / 60.0
+
+
 def parse_log_track(path: Path) -> list | None:
-    """Canon GP-E2 .LOG: NMEA $GPRMC sentences (UTC time + date + position)."""
+    """Canon GP-E2 .LOG: NMEA $GPRMC/$GNRMC sentences (UTC time + date +
+    position, ddmm.mmmm)."""
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
         return None
     pts = []
     for line in lines:
-        if not line.startswith("$GPRMC"):
+        if not (line.startswith("$GPRMC") or line.startswith("$GNRMC")):
             continue
         f = line.split(",")
         if len(f) < 10 or f[2] != "A":
@@ -957,8 +972,12 @@ def parse_log_track(path: Path) -> list | None:
         try:
             hh, mm, ss = int(t[0:2]), int(t[2:4]), int(t[4:6])
             dd, mo, yy = int(d[0:2]), int(d[2:4]), int(d[4:6])
-            lat = float(f[3]) / 100.0 * (1 if f[4] == "N" else -1)
-            lon = float(f[5]) / 100.0 * (1 if f[6] == "E" else -1)
+            lat = _nmea_degmin(float(f[3]))
+            lon = _nmea_degmin(float(f[5]))
+            if lat is None or lon is None:
+                continue
+            lat *= 1 if f[4] == "N" else -1
+            lon *= 1 if f[6] == "E" else -1
         except (ValueError, IndexError):
             continue
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
