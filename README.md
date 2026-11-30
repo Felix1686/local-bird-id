@@ -9,8 +9,8 @@ Point it at a folder of bird photos and it writes an XMP sidecar (common name
 photo. **Originals are never modified** - only sidecars + manifest + report.
 
 ```
-photo → EXIF (GPS + timestamp) → region + month → eBird candidate list
-      → BioCLIP 2 (CPU) → XMP + report
+photo → EXIF (GPS + timestamp, else a GPS-tracker file in the folder) → region
+      + month → eBird candidate list → BioCLIP 2 (CPU) → XMP + report
 ```
 
 ## Features
@@ -32,6 +32,13 @@ photo → EXIF (GPS + timestamp) → region + month → eBird candidate list
   photo software can read the verified species without knowing the `bird`
   namespace — and that status itself freezes the record, so even `--force`
   can't rewrite it.
+- **GPS tracker fallback**: when a photo has no GPS tag, birdid uses a GPS
+  track file in the photo folder — `.gpx`, Canon GP-E2 `.LOG`, or Holux `.TES`
+  (each point carries a full date+time) — matched to each photo by capture
+  time, so the region comes from real coordinates instead of the `--region`
+  default. Auto-detected in the folder (and a few ancestor levels);
+  `--no-tracker` opts out. `--region-prompt` pauses to ask for a country when
+  photos still have no GPS.
 - **Staged candidate ladder** (fast + accurate): the base region is always
   scored with the ±1-month grace window applied (a species at a season
   boundary - e.g. Asian Openbill in early Jan, when its month record starts in
@@ -617,6 +624,7 @@ A recommended layout (trip → location → photos):
     │   ├── 5M4_0001.CR2
     │   ├── 5M4_0001.JPG            ← RAW+JPG pair = ONE capture
     │   ├── 5M4_0002.JPG
+    │   ├── 05_48_04.TES            ← optional GPS tracker file (.gpx/.LOG/.TES)
     │   └── S123456789_observations.csv   ← optional eBird checklist export
     └── 260201-NewPlace/            ← new folders are picked up automatically
         └── 5M4_0003.JPG
@@ -646,6 +654,11 @@ A recommended layout (trip → location → photos):
   folder adds that day's species to the candidate list; a **central folder**
   (`~/.config/birdid/checklists/`, see below) does the same for every matching
   month. `--no-checklist` ignores both.
+- **GPS trackers**: drop a `.gpx`, `.LOG` (Canon GP-E2) or `.TES` (Holux)
+  track file into a photo folder and photos there that have **no GPS tag** get
+  their location from it (matched by capture time, with an auto-aligned clock
+  offset). Auto-detected in the folder and a few ancestor levels;
+  `--no-tracker` ignores them.
 
 ## Layout
 

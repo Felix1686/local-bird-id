@@ -1,7 +1,8 @@
 # Bird Photo ID pipeline (offline)
 
 `birdid.py` scans a folder of photos, resolves where/when each photo was taken
-(embedded GPS → folder-average GPS → `--region`; EXIF date → folder name like
+(embedded GPS → folder-average GPS → a GPS track file in the folder → `--region`;
+EXIF date → folder name like
 `260128-Botanic_Garden`), builds a species candidate list from the offline eBird
 tables (optionally boosted by an eBird checklist export in the photo folder),
 and classifies each bird with **BioCLIP 2** (pybioclip, CPU). It writes
@@ -155,6 +156,14 @@ python3 birdid.py /path/to/photos --max 10 --no-tui
 # Force a region for photos without GPS, and see the per-region tables:
 python3 birdid.py /path/to/photos --region DE
 python3 birdid.py --list-candidates
+
+# Pause-and-ask for a country when photos have no GPS (GUI protocol — the
+# viewer shows a dialog; blank answer keeps the --region default):
+python3 birdid.py /path/to/photos --region-prompt
+
+# Ignore GPS track files (.gpx/.LOG/.TES) in the photo folders (auto-detect
+# is on by default — this opts out):
+python3 birdid.py /path/to/photos --no-tracker
 ```
 
 Defaults are fine: data in the repo's `ebird/` folder, region `DE`.
@@ -168,6 +177,41 @@ guess dates for photos without EXIF. Per-folder reports, parent indexes,
 sidecars and the manifest are all written *next to* the photos; originals are
 never touched. See **Photo folder structure** in the top-level `README.md` for
 the layout and a worked example.
+
+## GPS tracker fallback (.gpx / .LOG / .TES)
+
+A dedicated GPS tracker may sit in the photo folder. When a photo has no GPS
+tag, birdid uses the tracker as the GPS source, matching the photo's capture
+time to the nearest track point — so the region resolves from real coordinates
+instead of the `--region` default (and the pause-and-ask prompt below never
+fires for it):
+
+- **Auto-detect**: birdid looks for a `.gpx`, `.LOG` or `.TES` file in the
+  photo folder (and up to 3 ancestor levels, for a trip-root layout); the
+  nearest file wins, `.gpx` > `.LOG` > `.TES`. `--no-tracker` disables this.
+- **Formats** — all three carry a full date+time in every point:
+  - `.gpx` — standard GPX XML `<trkpt>` points with `<time>`.
+  - `.LOG` — Canon GP-E2 NMEA `$GPRMC` sentences (UTC time + date + position).
+  - `.TES` — Holux 16-byte binary records (`flags u16 | dt u32 | lat i32/1e7 |
+    lon i32/1e7 | alt i16`), where `dt` is a bit-packed 32-bit timestamp
+    (sec 6b, min 6b, hour 5b, day 5b, month 4b, year 6b + 2000) — so the
+    recording date is stored in the file itself, no inference needed.
+- **Clock alignment**: trackers usually log UTC while camera clocks are local,
+  so a constant time offset is auto-aligned from the photos themselves
+  (15-min steps over ±14 h, tie → 0, refined by the mean residual); a photo
+  then matches the nearest track point within 10 min.
+- **Source column**: a tracker-resolved photo records `gps: tracker` in the
+  report/manifest — the viewer treats it like any other GPS source.
+
+## Pause-and-ask region (`--region-prompt`)
+
+When a run has photos with **no** GPS and no `--region` was given, birdid by
+default silently uses the `--region` default (`DE`). `--region-prompt`
+switches this to a machine-readable GUI protocol: birdid prints a
+`birdid-ask-region:` JSON question on stdout (count of GPS-less photos, the
+default code, the valid codes) and waits for one answer line on stdin. The
+birdid viewer shows this as a pause-and-ask dialog; a blank answer keeps the
+default.
 
 ## Behaviour (per the project plan)
 
@@ -183,8 +227,10 @@ the layout and a worked example.
 - **RAW-only files**: the embedded JPEG preview is extracted with exiftool for
   the model (temporary, never written over the RAW).
 - **Location fallbacks**: embedded GPS -> mean GPS of the surrounding folder
-  (a day's photos are usually one area) -> `--region`. The fallback source is
-  recorded in the report (`gps` column: embedded / folder-mean / none).
+  (a day's photos are usually one area) -> a GPS track file (.gpx / .LOG /
+  .TES) found in the photo folders -> `--region`. The fallback source is
+  recorded in the report (`gps` column: embedded / folder-mean / tracker /
+  none).
 - **Date fallbacks**: EXIF date -> folder names `YYMMDD-Location` /
   `YYMM-Event` (`date_source` column: exif / folder / today).
 - **Optional eBird checklist**: a `*_observations.csv` export in a photo folder
@@ -493,7 +539,7 @@ species, scientific_name, confidence, status, gps, date_source, alternatives,
 reasoning, avibase_url, datetime, central_added, central_outside`. `species` (the common name for birds, the exact scientific name for a
 non-bird whole-tree result) and `scientific_name` are always recorded; `gps` /
 `date_source` say where the location and date came from (embedded / folder-mean
-/ none and exif / folder / today), `avibase_url` is the Avibase page for the top
+/ tracker / none and exif / folder / today), `avibase_url` is the Avibase page for the top
 guess (blank when the bundled Clements file is unavailable), and
 `central_added` / `central_outside` list the central-checklist species used and
 those missing from the region's table (feature 2).
@@ -545,4 +591,5 @@ explicit path on top of the per-folder files.
 
 - Text-image classifiers are good on common species, weaker on look-alikes /
   juveniles / females. Treat results as suggestions and confirm tricky IDs.
-- Photos without GPS fall back to `--region`.
+- Photos without GPS fall back to a GPS track file in the folder
+  (`.gpx`/`.LOG`/`.TES`), then to `--region`.
