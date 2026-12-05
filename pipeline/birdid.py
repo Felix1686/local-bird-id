@@ -132,7 +132,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.0.0"
+PIPELINE_VERSION = "1.0.1"
 
 
 def _git_commit_short() -> str | None:
@@ -2361,6 +2361,51 @@ class NpuImageEncoder:
         return feat / n if n > 0.0 else feat
 
 
+_RANK_NAMES = ("genus", "family", "order", "class", "phylum", "kingdom")
+
+
+def _pick_group_filter(tol, prefilter, ranks):
+    """Select the ToL filter for a group-partial pin (see
+    BioclipClassifier.classify_partial_prefilter).
+
+    The pinned VALUE is the group's identity, and the ToL taxonomy's rank
+    placement of that name can differ from the rank the viewer stored in the
+    sidecar ladder: the viewer writes a snake pin as order=Squamata, but ToL
+    lists Squamata as a CLASS with thousands of species and carries just ONE
+    spurious species under an ORDER also named Squamata. A filter built on the
+    ladder's rank alone therefore collapses the prediction onto that degenerate
+    one-species subset - every photo in the partial run comes back as the same
+    species at ~100%. So each pinned value is looked up at EVERY ToL rank and
+    the LARGEST matching subset is used: the most inclusive valid reading of
+    the name (a genuine deep pin like a genus still wins, because its value is
+    a valid label only at that rank).
+
+    Returns (mask, used_rank, used_value) for the deepest pinned value that
+    matches any ToL rank, or (None, None, None) when no pinned value is a valid
+    ToL label (the caller then falls back to the whole tree). `ranks` maps the
+    rank names above to the caller's pybioclip Rank enum values."""
+    for rank_name in _RANK_NAMES:
+        value = (prefilter or {}).get(rank_name)
+        if not value:
+            continue
+        best = None
+        best_rank = None
+        best_size = 0
+        for up_rank in _RANK_NAMES:
+            try:
+                candidate = tol.create_taxa_filter(ranks[up_rank], [value])
+            except ValueError:
+                # this rank has no such label - try the next rank up
+                continue
+            size = int(candidate.sum()) if hasattr(candidate, "sum") \
+                else sum(1 for b in candidate if b)
+            if size and size > best_size:
+                best, best_rank, best_size = candidate, up_rank, size
+        if best is not None:
+            return best, best_rank, value
+    return None, None, None
+
+
 class BioclipClassifier(Classifier):
     """BioCLIP 2 (pybioclip) - text-conditioned species classifier. The image
     encoder runs on the CPU by default, or on the AMD NPU via ONNX/VitisAI
@@ -2626,42 +2671,27 @@ class BioclipClassifier(Classifier):
         (``{'genus':..., 'family':..., 'order':..., 'class':...,
         'phylum':..., 'kingdom':...}``, missing ranks empty) from the sidecar.
 
-        The pybioclip filter is built for the lowest rank present and, if that
-        exact value is not a rank in the ToL labels (e.g. the COL class
-        'Reptilia' does not exist there — reptiles are the squamate orders),
-        falls back to the next rank up the ladder (genus -> family -> order ->
-        class -> phylum -> kingdom). The filtered embedding subset MUST be
-        reset afterwards: pybioclip caches it on the classifier object, so
-        without the reset the very next whole-tree predict would silently be
+        ``_pick_group_filter`` selects the filter: each pinned value is looked
+        up at EVERY ToL rank (not just the rank the viewer wrote it under) and
+        the LARGEST matching subset wins, so a pin whose name ToL places at a
+        higher rank than the ladder does still restricts correctly — e.g. the
+        viewer writes a snake as order=Squamata, but ToL lists Squamata as a
+        CLASS (with thousands of species) and carries only one spurious species
+        as an order; a rank-only lookup would collapse every photo in the run
+        onto that one species at ~100%. A ladder value that matches no ToL rank
+        (e.g. the COL class 'Reptilia') widens up the ladder (genus -> family
+        -> order -> class -> phylum -> kingdom). The filtered embedding subset
+        MUST be reset afterwards: pybioclip caches it on the classifier object,
+        so without the reset the very next whole-tree predict would silently be
         restricted to this group too."""
         tol = self._load_tol()
-        mask = None
-        used = None
-        for rank_name, rank_enum in (
-            ("genus", self._Rank.GENUS),
-            ("family", self._Rank.FAMILY),
-            ("order", self._Rank.ORDER),
-            ("class", self._Rank.CLASS),
-            ("phylum", self._Rank.PHYLUM),
-            ("kingdom", self._Rank.KINGDOM),
-        ):
-            value = (prefilter or {}).get(rank_name)
-            if not value:
-                continue
-            try:
-                candidate = tol.create_taxa_filter(rank_enum, [value])
-                if any(candidate):
-                    mask = candidate
-                    used = (rank_name, value)
-                    break
-            except ValueError:
-                # rank value absent from the ToL labels - widen to the rank
-                # above (genus -> family -> ... -> kingdom).
-                continue
+        ranks = {name: getattr(self._Rank, name.upper()) for name in _RANK_NAMES}
+        mask, used_rank, used_value = _pick_group_filter(tol, prefilter, ranks)
         if mask is None:
             self._report("classify", "no ToL label matches the partial "
                                      "group - falling back to the whole tree")
             return self._classify_tol(str(image), tax)
+        used = (used_rank, used_value)
         try:
             tol.apply_filter(mask)
             self._report("classify", f"group-partial prefilter "
