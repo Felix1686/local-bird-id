@@ -51,6 +51,7 @@ Commands
 from __future__ import annotations
 
 import csv
+import json
 import os
 import sys
 import time
@@ -97,6 +98,61 @@ COARSE_LABELS = [
     "a photo of a fish", "a photo of a plant", "a photo of a fungus",
     "a photo of something else",
 ]
+
+# ---------------------------------------------------------------------------
+# Bird-name locales (the eBird common-name languages, from eBird's "Bird Names
+# in eBird" list — 73 languages + regional variants = 118 regional name sets).
+# code -> English name of the set. The taxonomy API returns each set's names
+# via `locale=`, so a `de` fetch yields the German names, `fr_CA` the Canadian
+# French names, and so on. A name set marked "Limited to species known from
+# <region>" simply lacks a translation for species outside that region — the
+# viewer falls back through secondary -> English for those.
+# ---------------------------------------------------------------------------
+LOCALES = {
+    "en": "English",
+    "en_UK": "English (United Kingdom)", "en_US": "English (United States)",
+    "en_AU": "English (Australia)", "en_NZ": "English (New Zealand)",
+    "en_ZA": "English (South Africa)", "en_IN": "English (India)",
+    "en_HK": "English (Hong Kong)", "en_MY": "English (Malaysia)",
+    "en_PH": "English (Philippines)", "en_BD": "English (Bangladesh)",
+    "en_AE": "English (UAE)", "en_KE": "English (Kenya)",
+    "en_AVI": "English (AviList)", "en_IOC": "English (IOC)", "en_HBW": "English (HBW)",
+    "de": "German", "de_CH": "German (Switzerland)", "de_AT": "German (Austria)",
+    "fr": "French", "fr_FR": "French (France)", "fr_CA": "French (Canada)",
+    "fr_HT": "French (Haiti)", "fr_AOU": "French (AOU)", "fr_GF": "French (French Guiana)",
+    "fr_GP": "French (Guadeloupe)",
+    "es": "Spanish", "es_ES": "Spanish (Spain)", "es_MX": "Spanish (Mexico)",
+    "es_AR": "Spanish (Argentina)", "es_CL": "Spanish (Chile)", "es_PE": "Spanish (Peru)",
+    "es_EC": "Spanish (Ecuador)", "es_VE": "Spanish (Venezuela)",
+    "es_BO": "Spanish (Bolivia)", "es_PY": "Spanish (Paraguay)", "es_UY": "Spanish (Uruguay)",
+    "es_CR": "Spanish (Costa Rica)", "es_PA": "Spanish (Panama)", "es_CU": "Spanish (Cuba)",
+    "es_DO": "Spanish (Dominican Republic)", "es_PR": "Spanish (Puerto Rico)",
+    "es_HN": "Spanish (Honduras)",
+    "pt_BR": "Portuguese (Brazil)", "pt_PT": "Portuguese (Portugal)",
+    "pt_AO": "Portuguese (Angola)", "pt_RAA": "Portuguese (Azores)", "pt_RAM": "Portuguese (Madeira)",
+    "it": "Italian", "nl": "Dutch", "da": "Danish", "sv": "Swedish",
+    "no": "Norwegian", "fi": "Finnish", "is": "Icelandic", "fo": "Faroese",
+    "et": "Estonian", "lv": "Latvian", "lt": "Lithuanian",
+    "pl": "Polish", "cs": "Czech", "sk": "Slovak", "hu": "Hungarian",
+    "ro": "Romanian", "bg": "Bulgarian", "hr": "Croatian", "sr": "Serbian",
+    "sl": "Slovenian", "el": "Greek", "tr": "Turkish", "ru": "Russian",
+    "uk": "Ukrainian", "ka": "Georgian", "hy": "Armenian", "az": "Azerbaijani",
+    "kk": "Kazakh", "ky": "Kyrgyz", "mn": "Mongolian", "tg": "Tajik",
+    "sq": "Albanian", "eu": "Basque", "ca": "Catalan", "gl": "Galician",
+    "ast": "Asturian", "cy": "Welsh", "af": "Afrikaans", "zu": "Zulu",
+    "ar": "Arabic", "he": "Hebrew", "fa": "Persian",
+    "hi": "Hindi", "bn": "Bengali", "bn_IN": "Bengali (India)", "bn_BD": "Bengali (Bangladesh)",
+    "gu": "Gujarati", "kn": "Kannada", "ml": "Malayalam", "mr": "Marathi",
+    "pa": "Punjabi", "ta_IN": "Tamil (India)", "te": "Telugu", "or": "Odia",
+    "as": "Assamese", "ks_IN": "Kashmiri (India)", "kok": "Konkani",
+    "mni": "Manipuri", "lus": "Mizo", "lbj": "Ladakhi",
+    "ne_IN": "Nepali (India)", "ne_NP": "Nepal",
+    "zh": "Chinese", "zh_HK": "Chinese (Hong Kong)", "zh_SIM": "Chinese (Simplified)",
+    "ja": "Japanese", "ko": "Korean", "th": "Thai", "id": "Indonesian",
+    "mi": "Māori", "haw": "Hawaiian", "ht_HT": "Creole (Haiti)",
+}
+
+NAMES_DIR = "names"   # per-locale cached common names, under the data dir
 
 # ---------------------------------------------------------------------------
 # Registry: what can be downloaded
@@ -591,6 +647,63 @@ def download_taxonomy(data_dir: Path) -> Path:
         print(f"birdid:   3. put it at  {v26}")
         print("birdid: then rerun this command - it will use the file as-is.")
         raise RuntimeError(f"no taxonomy available (network error: {e})") from e
+
+
+# ---------------------------------------------------------------------------
+# Bird-name locales (display languages for the viewer, like Merlin's)
+# ---------------------------------------------------------------------------
+
+def list_locales() -> dict[str, str]:
+    """The eBird common-name locales this pipeline can fetch (code -> English
+    name of the set). Static: mirrors eBird's 'Bird Names in eBird' list."""
+    return dict(LOCALES)
+
+
+def locale_names_path(data_dir: Path, locale: str) -> Path:
+    return Path(data_dir) / NAMES_DIR / f"{locale}.json"
+
+
+def _build_locale_names_file(data_dir: Path, locale: str, rows) -> Path:
+    """Turn a list of eBird taxonomy rows (from the API's `?locale=` response)
+    into the cached `{scientific: common name}` file (species category only).
+    Testable without the network: `rows` is any iterable of dicts. Returns the
+    written path. Raises RuntimeError when the locale produced no species
+    names (a locale the API doesn't serve falls back to English - harmless,
+    but it would just cache the English names, so tell the user)."""
+    names: dict[str, str] = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("category") not in (None, "species"):
+            continue
+        sci = (row.get("sciName") or "").strip().lower()
+        name = (row.get("comName") or "").strip()
+        if sci and name:
+            names[sci] = name
+    if not names:
+        raise RuntimeError(
+            f"eBird returned no species names for locale '{locale}' - the "
+            "locale may not be served by the API (it would only be English)")
+    path = locale_names_path(data_dir, locale)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(names, ensure_ascii=False, sort_keys=True, indent=1),
+        encoding="utf-8")
+    return path
+
+
+def download_locale_names(data_dir: Path, locale: str,
+                          key: str | None = None) -> int:
+    """Fetch one locale's common names from the eBird taxonomy API and cache
+    them as `names/<locale>.json` under the data dir (scientific -> common
+    name, species rows). The taxonomy endpoint works without a key; the key
+    header is sent when one is stored. Needs network once per locale. Returns
+    the number of names cached."""
+    headers = {"X-eBirdApiToken": key} if key else {}
+    url = f"{API_BASE}/ref/taxonomy/ebird?locale={locale}&fmt=json"
+    data = http_get_json(url, headers)
+    path = _build_locale_names_file(data_dir, locale, data)
+    return len(json.loads(path.read_text(encoding="utf-8")))
 
 
 # ---------------------------------------------------------------------------

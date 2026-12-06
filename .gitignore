@@ -13,6 +13,10 @@ ebird/eBird_Taxonomy_v2023.csv
 # committed curated seeds in ebird/regions/.
 ebird/regions_generated/
 
+# Per-locale bird-name caches from `birdid --ebird-names` - same API-derived
+# provenance as regions_generated/, never committed (eBird API data).
+ebird/names/
+
 # Local runtime logs
 *.log
 

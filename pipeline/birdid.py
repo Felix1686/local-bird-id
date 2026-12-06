@@ -132,7 +132,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.0.1"
+PIPELINE_VERSION = "1.0.2"
 
 
 def _git_commit_short() -> str | None:
@@ -5801,6 +5801,17 @@ def main():
                          "subregions)")
     ap.add_argument("--api", nargs="?", const="__show__", metavar="KEY",
                     help="store your eBird API key (--api <key>); bare --api shows status")
+    ap.add_argument("--ebird-locales", action="store_true",
+                    help="list the eBird common-name locales (code<TAB>English "
+                         "name) the viewer can download for bilingual display "
+                         "(e.g. de, fr_CA, pt_BR, zh_HK, ...)")
+    ap.add_argument("--ebird-names", metavar="LOCALE",
+                    help="download one locale's common names from the eBird "
+                         "taxonomy API into <data_dir>/names/<LOCALE>.json "
+                         "(scientific -> name, species rows; needs network once; "
+                         "the taxonomy endpoint works without a key). The viewer "
+                         "reads these files to localize the bird-name display "
+                         "(primary + secondary language, Merlin-style).")
     ap.add_argument("--initialize", action="store_true",
                     help="one-time setup: download the eBird taxonomy + BioCLIP 2/"
                          "TreeOfLife backends so everything works offline")
@@ -5887,7 +5898,8 @@ def main():
     # --- data management commands (no photo folder needed) ---
     mgmt = (args.initialize or args.download_backends or args.download_detector
             or args.api is not None or args.list is not None or args.download
-            or args.update or args.cache is not None or args.status)
+            or args.update or args.cache is not None or args.status
+            or args.ebird_locales or args.ebird_names is not None)
     if mgmt:
         try:
             if args.download_detector:
@@ -5899,6 +5911,24 @@ def main():
                 Path(args.checklists_dir).mkdir(parents=True, exist_ok=True)
                 print(f"birdid: central checklists dir: {args.checklists_dir} "
                       "(drop eBird exports like S123456789_observations.csv there)")
+            elif args.ebird_locales:
+                from ebird_data import list_locales
+                for code, name in list_locales().items():
+                    print(f"{code}\t{name}")
+            elif args.ebird_names is not None:
+                from ebird_data import list_locales, download_locale_names
+                # The locale code keeps its case (eBird codes are mixed-case:
+                # en_UK, pt_BR, zh_HK …) so the cached file name matches the
+                # code the viewer's pickers send back.
+                locale = args.ebird_names.strip()
+                if locale not in list_locales():
+                    raise SystemExit(
+                        f"birdid: unknown eBird locale '{locale}'.\n"
+                        "        Run 'birdid --ebird-locales' for the codes "
+                        "this pipeline can download.")
+                n = download_locale_names(data_dir, locale)
+                print(f"birdid: cached {n} {locale} common names -> "
+                      f"{data_dir / 'names' / (locale + '.json')}")
             elif args.api is not None:
                 from ebird_data import handle_api
                 handle_api(args.api)

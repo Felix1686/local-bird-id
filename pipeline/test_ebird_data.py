@@ -13,6 +13,7 @@ Pins the contracts --download and --update rely on:
   * the 12-char month mask and the region-table header shape
 """
 import io
+import json
 import sys
 import tempfile
 import struct
@@ -572,6 +573,42 @@ def run():
     check(".gpx is preferred over .TES in the same folder",
           reg3[str(f3.resolve())].kind == "gpx",
           reg3[str(f3.resolve())].kind)
+
+    # --- bird-name locale cache (`--ebird-names`) ---
+    # The pure builder: species-category rows -> {scientific: name}, written
+    # under <data_dir>/names/<locale>.json. Subspecies/forms are dropped; the
+    # scientific key is lowercased exactly like taxonomy.json's keys.
+    ndir = Path(tempfile.mkdtemp(prefix="birdid_names_"))
+    rows = [
+        {"sciName": "Hirundo rustica", "comName": "Rauchschwalbe",
+         "category": "species"},
+        {"sciName": "Hirundo rustica gutturalis", "comName": "Ostasiatische Rauchschwalbe",
+         "category": "subspecies"},
+        {"sciName": "Acrocephalus", "comName": "Rohrsänger",
+         "category": "genus"},
+        {"sciName": "", "comName": "Kein Name", "category": "species"},
+        {"sciName": "Turdus merula", "comName": "", "category": "species"},
+    ]
+    p = ebird_data._build_locale_names_file(ndir, "de", rows)
+    check("locale names file path = <data_dir>/names/<locale>.json",
+          p == ndir / "names" / "de.json", str(p))
+    names = json.loads(p.read_text(encoding="utf-8"))
+    check("locale names cache drops non-species categories",
+          set(names) == {"hirundo rustica"}, f"{sorted(names)}")
+    check("locale names cache lowercases the scientific key",
+          "hirundo rustica" in names and "Hirundo rustica" not in names)
+    check("locale names cache keeps the exact common name",
+          names["hirundo rustica"] == "Rauchschwalbe")
+    empty = [{"sciName": "X y", "comName": "ignored", "category": "subspecies"}]
+    try:
+        ebird_data._build_locale_names_file(ndir, "fr", empty)
+        check("locale with no species names raises", False)
+    except RuntimeError:
+        check("locale with no species names raises", True)
+    check("available locales is the static eBird list",
+          ebird_data.list_locales()["de_CH"] == "German (Switzerland)"
+          and "en_UK" in ebird_data.list_locales()
+          and len(ebird_data.list_locales()) >= 118)
 
     print("\n============================================")
     if FAILURES:
