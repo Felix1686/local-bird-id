@@ -132,7 +132,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.0.2"
+PIPELINE_VERSION = "1.0.3"
 
 
 def _git_commit_short() -> str | None:
@@ -2724,12 +2724,25 @@ class BioclipClassifier(Classifier):
         self._report("classify", f"BioCLIP 2 model + cache ready in "
                                  f"{time.time() - t0:.0f}s")
 
-    def classify(self, image, ladder, tax, region, month, dt):
+    def classify(self, image, ladder, tax, region, month, dt, force_bird=False):
         image = str(image)
 
         # --- stage 1: coarse category (one shared image encode) ---
         self._report("classify", f"encoding {Path(image).name} (coarse pass)")
         img_feat = self._encode_image(image)
+
+        # The viewer flagged this capture as a bird (bird:asBird=true): a
+        # RE-RUNNABLE REQUEST that overrides the coarse bird/non-bird gate, so a
+        # photo the pre-filter once excluded as 'non-bird' still gets the full
+        # bird ladder on the next run. The coarse stage is skipped — its whole
+        # job is the gate we are told to ignore — while the shared image encode
+        # above is still reused by the ladder.
+        if force_bird:
+            self._report("classify", f"bird:asBird - user flagged "
+                                     f"{Path(image).name} as a bird; forcing "
+                                     f"the bird ladder")
+            return self._classify_bird(img_feat, ladder, region, month)
+
         coarse = self._score_names(img_feat, COARSE_LABELS, 1)
         cat_raw, coarse_conf = coarse[0]
         cat = str(cat_raw).replace("a photo of a ", "").replace("a photo of ", "")
@@ -3764,6 +3777,11 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     # a multi run sets it again (see _set_regions). Capture it before the
     # bird:* strip below and re-assert it when this run isn't multi.
     was_multi = bool(_find(root, "//bird:multiBird[text()='true']"))
+    # The viewer flagged this capture 'this is a bird' (bird:asBird) — a
+    # re-runnable REQUEST (see sidecar_as_bird), orthogonal to the regions
+    # machinery. It must survive EVERY run type (single, multi, --analyze-all)
+    # until the user un-flags it, so it is captured here and re-asserted below.
+    was_as_bird = bool(_find(root, "//bird:asBird[text()='true']"))
 
     # A sidecar birdid created (or already manages) is "owned": with the
     # opt-in --dc-fields flag birdid may also maintain the human-readable
@@ -3816,16 +3834,24 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     # file not updated) — every box save / flag toggle / confirm breaks. The
     # canonical bird:* fields are re-written into `desc` below, so removing the
     # strays consolidates the record; the multi_keep pass-through applies only
-    # to the canonical block's preserved multi-bird request fields.
+    # to the canonical block's preserved multi-bird request fields, and the
+    # viewer's 'this is a bird' request (bird:asBird) survives every run type
+    # the same way.
     for d in descs:
         for el in list(d):
             if el.tag.startswith(f"{{{BIRD_NS}}}"):
+                if d is desc and was_as_bird and el.tag == f"{{{BIRD_NS}}}asBird":
+                    continue
                 if d is desc and was_multi and not regions and el.tag in multi_keep:
                     continue
                 d.remove(el)
 
-    # re-assert the flag when it was NOT preserved above (i.e. a multi run
-    # that produced no regions still keeps the request queued)
+    # re-assert the flags when they were NOT preserved above (an asBird request
+    # is kept on any run; a multi run that produced no regions still keeps the
+    # multi request queued)
+    if was_as_bird and not any(
+            el.tag == f"{{{BIRD_NS}}}asBird" for el in desc):
+        _set_text(desc, "asBird", BIRD_NS, "true")
     if was_multi and not regions and not any(
             el.tag == f"{{{BIRD_NS}}}multiBird" for el in desc):
         _set_text(desc, "multiBird", BIRD_NS, "true")
@@ -4909,6 +4935,27 @@ def sidecar_multi(sidecar: Path) -> bool:
         return False
 
 
+def sidecar_as_bird(sidecar: Path) -> bool:
+    """True when the capture is flagged 'this is a bird' (bird:asBird=true).
+
+    A RE-RUNNABLE REQUEST set from the viewer, mirroring ``bird:multiBird``: the
+    user asserts a photo the coarse pre-filter excluded as 'non-bird' really IS
+    a bird, so the next run must queue it and classify it through the BIRD
+    ladder (``classify(..., force_bird=True)``) instead of skipping it. It
+    never freezes the record: once the run identifies a bird, the sidecar reads
+    'done' and the flag stops mattering (it only re-asserts the bird branch if
+    the capture is ever re-queued); it survives every re-run (see
+    ``write_sidecar``) until the user un-flags it."""
+    if not sidecar.exists():
+        return False
+    try:
+        root = _xmp_tree(sidecar)
+        st = _find(root, "//bird:asBird")
+        return bool(st and st[0].text and st[0].text.strip().lower() == "true")
+    except Exception:
+        return False
+
+
 def _read_regions(sidecar: Path) -> list[dict]:
     """Read the per-bird region records back from a sidecar (bird:regions).
 
@@ -5039,6 +5086,15 @@ def classify_capture(cap: Capture, force: bool = False) -> str:
     st = sidecar_status(cap.sidecar())
     if st == "partial":
         return "partial"
+    # The viewer flagged this capture as a bird (bird:asBird=true) — a
+    # RE-RUNNABLE REQUEST, not a verdict. It lifts the coarse pre-filter's
+    # 'non-bird' verdict (the photo the user says is a bird was skipped by the
+    # detector), so the next run queues it and classify() forces the bird
+    # ladder. It never re-opens a capture that was already identified: an
+    # asBird capture that reads 'done' is just a bird, and the flag only
+    # matters while the coarse stage would otherwise exclude it.
+    if sidecar_as_bird(cap.sidecar()) and st == "non-bird":
+        return "pending"
     if force:
         return "pending"
     return st or "pending"
@@ -6131,6 +6187,7 @@ def main():
         pending = []
         done_n = 0
         nb_n = 0
+        as_bird_n = 0
         error_n = 0
         confirmed_n = 0
         partial_n = 0
@@ -6169,6 +6226,12 @@ def main():
                 if args.partial_only:
                     partial_only_skipped_n += 1
                 else:
+                    # A viewer 'this is a bird' request (bird:asBird) re-queues
+                    # a capture the coarse pre-filter once excluded as
+                    # 'non-bird' — the run classifies it through the bird
+                    # ladder (see classify(..., force_bird=True)).
+                    if sidecar_as_bird(cap.sidecar()):
+                        as_bird_n += 1
                     pending.append(cap)
             elif status == "confirmed":
                 # user-confirmed: frozen - never re-processed, even under
@@ -6224,6 +6287,11 @@ def main():
                     "(sidecars kept, only bird-ID fields overwritten; "
                     "user-confirmed captures are exempt; group-partials stay "
                     "prefiltered to their pinned group).")
+            if as_bird_n:
+                summary_lines.append(
+                    f"as-bird: {as_bird_n} capture(s) flagged 'this is a bird' "
+                    "(bird:asBird) queued - each identified through the bird "
+                    "ladder, bypassing the coarse non-bird gate.")
             for cap in pending[:20]:
                 summary_lines.append(f"  [pending] {cap.primary()} -> {cap.sidecar()}")
             if len(pending) > 20:
@@ -6528,12 +6596,21 @@ def main():
                             if key in burst_results:
                                 result = burst_results[key]
                             else:
+                                # A burst member that failed the same-bird gate
+                                # falls back to its own single-frame ID — honor
+                                # a viewer 'this is a bird' flag (bird:asBird)
+                                # there too.
                                 result = classifier.classify(primary, ladder,
                                                              taxonomy, region,
-                                                             month, dt)
+                                                             month, dt,
+                                                             force_bird=sidecar_as_bird(sidecar))
                         else:
+                            # A viewer 'this is a bird' request (bird:asBird)
+                            # forces the bird ladder instead of the coarse
+                            # non-bird gate (see classify()).
                             result = classifier.classify(primary, ladder, taxonomy,
-                                                         region, month, dt)
+                                                         region, month, dt,
+                                                         force_bird=sidecar_as_bird(sidecar))
 
                     tui.set(stage="parse", message="normalising species")
                     if not isinstance(result, dict) or not result.get("species"):
