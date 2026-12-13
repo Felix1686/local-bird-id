@@ -5947,6 +5947,14 @@ def main():
                          "downloaded models) - the viewer's management panel "
                          "and feature gating read this. Local-only, no network, "
                          "no model load.")
+    ap.add_argument("--download-hotspots", nargs="+", metavar="CODE",
+                    help="fetch the eBird hotspot reference list for each "
+                         "region into <data_dir>/hotspots/<CODE>.json - a "
+                         "compact offline store the viewer's day report reads "
+                         "for precise place names (nearest hotspot instead of "
+                         "just the country). Codes are eBird region codes "
+                         "(SG, DE, ... or a subnational1 like US-CA); one file "
+                         "per code, rate-limited, needs an API key (--api).")
     args = ap.parse_args()
 
     data_dir = Path(args.data_dir)
@@ -5955,10 +5963,15 @@ def main():
     mgmt = (args.initialize or args.download_backends or args.download_detector
             or args.api is not None or args.list is not None or args.download
             or args.update or args.cache is not None or args.status
+            or args.download_hotspots is not None
             or args.ebird_locales or args.ebird_names is not None)
     if mgmt:
         try:
-            if args.download_detector:
+            if args.download_hotspots is not None:
+                from ebird_data import download_hotspots, get_api_key
+                download_hotspots(data_dir, args.download_hotspots,
+                                  key=get_api_key())
+            elif args.download_detector:
                 run_download_detector()
             elif args.initialize or args.download_backends:
                 from ebird_data import initialize

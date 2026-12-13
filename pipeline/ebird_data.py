@@ -1235,6 +1235,51 @@ def update(data_dir: Path, tokens: list[str], year: int | None = None,
                   update=True)
 
 
+HOTSPOTS_DIR = "hotspots"
+
+
+def download_hotspots(data_dir: Path, codes: list[str], key: str | None = None):
+    """Fetch the eBird hotspot reference list for each region into a compact
+    offline store the viewer's day report reads for place names.
+
+    One file per region: ``<data_dir>/hotspots/<CODE>.json`` = a list of
+    ``{locId, locName, countryCode, subnational1Code, lat, lng}`` records (the
+    fields the day-report geocoder needs; the API's observation counts / dates
+    are dropped). Rate-limited exactly like the region-table downloads. The
+    viewer merges every ``hotspots/*.json`` and does nearest-point lookups
+    fully offline. Needs an API key (--api).
+    """
+    if not key:
+        raise RuntimeError(
+            "downloading hotspots needs an eBird API key - run: birdid --api <your-key>")
+    out_dir = data_dir / HOTSPOTS_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for code in codes:
+        code = code.strip().upper()
+        if not code:
+            continue
+        url = f"{API_BASE}/ref/hotspot/{code}?fmt=json"
+        try:
+            data = http_get_json(url, {"X-eBirdApiToken": key})
+        except RuntimeError as e:
+            print(f"birdid: hotspot {code}: SKIPPED - {e}")
+            continue
+        rows = [
+            {
+                "locId": h.get("locId", ""),
+                "locName": h.get("locName", ""),
+                "countryCode": h.get("countryCode", ""),
+                "subnational1Code": h.get("subnational1Code", ""),
+                "lat": h.get("lat"),
+                "lng": h.get("lng"),
+            }
+            for h in data if h.get("locId") and h.get("lat") is not None
+        ]
+        path = out_dir / f"{code}.json"
+        path.write_text(json.dumps(rows, indent=1, ensure_ascii=False))
+        print(f"birdid: hotspots {code}: {len(rows)} written -> {path}")
+
+
 def _sample_with_progress(region_code: str, key: str, year: int, sample_dates: int,
                           today: date | None = None):
     total = 12 * sample_dates
