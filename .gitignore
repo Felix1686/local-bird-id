@@ -22,3 +22,7 @@ ebird/names/
 
 # Graphify knowledge-graph output (rebuilt on demand)
 graphify-out/
+
+# API-derived hotspot reference lists from `birdid --download-hotspots` -
+# never committed (eBird API data), same provenance as regions_generated/.
+ebird/hotspots/

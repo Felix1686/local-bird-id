@@ -421,6 +421,83 @@ def run():
     finally:
         ebird_data._download_country = old_country
 
+    print("\n== E9: hotspots ride along with the country bird-data download ==")
+    # The day report's offline geocoder reads <data_dir>/hotspots/*.json; a
+    # country's bird-data download must also fetch its hotspot reference so the
+    # place store exists wherever bird data does (previously only the separate
+    # --download-hotspots flag did this, so e.g. TH had no TH.json).
+    tmp = Path(tempfile.mkdtemp(prefix="birdid-hs-"))
+    fake = [
+        {"locId": "L1", "locName": "Kaeng Krachan National Park",
+         "countryCode": "TH", "subnational1Code": "TH-", "lat": 12.80,
+         "lng": 99.44, "numSpeciesAllTime": 999},   # extra fields dropped
+        {"locId": "L2", "locName": "Unnamed", "countryCode": "TH",
+         "subnational1Code": "TH-", "lat": None, "lng": 99.5},  # no GPS -> dropped
+    ]
+    calls = {"n": 0}
+
+    def _fake_get(url, headers=None, retries=3):
+        calls["n"] += 1
+        return fake
+
+    old_get = ebird_data.http_get_json
+    ebird_data.http_get_json = _fake_get
+    try:
+        ebird_data.download_hotspots(tmp, ["TH"], key="KEY")
+        p = tmp / "hotspots" / "TH.json"
+        check("download_hotspots writes <data>/hotspots/TH.json",
+              p.is_file(), str(p))
+        rows = json.loads(p.read_text())
+        check("hotspot records keep only the geocoder fields (no-GPS dropped)",
+              rows == [{"locId": "L1", "locName": "Kaeng Krachan National Park",
+                        "countryCode": "TH", "subnational1Code": "TH-",
+                        "lat": 12.80, "lng": 99.44}],
+              str(rows))
+        n_before = calls["n"]
+        ebird_data.download_hotspots(tmp, ["TH"], key="KEY", skip_existing=True)
+        check("skip_existing leaves an existing hotspot file alone",
+              calls["n"] == n_before and p.is_file(),
+              f"http calls {calls['n']} (was {n_before})")
+    finally:
+        ebird_data.http_get_json = old_get
+
+    # _run_download's country path fetches the country's hotspots (skipping an
+    # existing file); pool downloads are left alone (no API burn).
+    hs_calls = {}
+
+    def _capture_hs(data_dir, codes, key=None, skip_existing=False):
+        hs_calls["args"] = dict(codes=codes, key=key, skip_existing=skip_existing)
+
+    old_country = ebird_data._download_country
+    old_pool = ebird_data._download_pool
+    old_hs = ebird_data.download_hotspots
+    ebird_data._download_country = lambda *a, **k: None
+    ebird_data._download_pool = lambda *a, **k: None
+    ebird_data.download_hotspots = _capture_hs
+    try:
+        ebird_data._run_download(_HERE_DATA, ["TH"], None, 2, "KEY", False,
+                                 update=False)
+        got = hs_calls.get("args") or {}
+        check("--download country TH also fetches TH hotspots",
+              got.get("codes") == ["TH"] and got.get("skip_existing") is True,
+              str(got))
+        hs_calls.clear()
+        ebird_data._run_download(_HERE_DATA, ["DE"], None, 2, "KEY", False,
+                                 update=True)
+        got2 = hs_calls.get("args") or {}
+        check("--update country DE also ensures DE hotspots",
+              got2.get("codes") == ["DE"] and got2.get("skip_existing") is True,
+              str(got2))
+        hs_calls.clear()
+        ebird_data._run_download(_HERE_DATA, ["region"], None, 2, "KEY", False,
+                                 update=False)
+        check("pool downloads do not expand into per-country hotspots",
+              "args" not in hs_calls, str(hs_calls.get("args")))
+    finally:
+        ebird_data._download_country = old_country
+        ebird_data._download_pool = old_pool
+        ebird_data.download_hotspots = old_hs
+
     print("\n== F0: GPS track file fallback (.gpx / .LOG / .TES) ==")
 
     def _pack_tes_dt(t):

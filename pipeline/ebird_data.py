@@ -1207,6 +1207,14 @@ def _run_download(data_dir: Path, tokens: list[str], year: int | None,
         _download_country(generated_dir, code, label, year, sample_dates, key,
                           subnational, today=today, update=update,
                           target_date=target_date)
+        # The viewer's day report reverse-geocodes against an offline hotspot
+        # store; fetch the country's hotspots together with its bird data so
+        # the place store exists wherever bird data does. Already-present files
+        # are skipped (the reference changes rarely); `--download-hotspots
+        # <CODE>` is the explicit refresh. Pool downloads are not expanded here
+        # (a whole continent would mean dozens of API calls) - run
+        # `--download-hotspots <COUNTRY>...` for those.
+        download_hotspots(data_dir, [code], key=key, skip_existing=True)
     else:
         _download_pool(generated_dir, code, label, year, sample_dates, key,
                        today=today, update=update)
@@ -1238,7 +1246,8 @@ def update(data_dir: Path, tokens: list[str], year: int | None = None,
 HOTSPOTS_DIR = "hotspots"
 
 
-def download_hotspots(data_dir: Path, codes: list[str], key: str | None = None):
+def download_hotspots(data_dir: Path, codes: list[str], key: str | None = None,
+                      skip_existing: bool = False):
     """Fetch the eBird hotspot reference list for each region into a compact
     offline store the viewer's day report reads for place names.
 
@@ -1248,6 +1257,12 @@ def download_hotspots(data_dir: Path, codes: list[str], key: str | None = None):
     are dropped). Rate-limited exactly like the region-table downloads. The
     viewer merges every ``hotspots/*.json`` and does nearest-point lookups
     fully offline. Needs an API key (--api).
+
+    ``skip_existing=True`` leaves an already-present ``<CODE>.json`` alone (the
+    hotspot reference changes rarely) — used when hotspots ride along with the
+    country's bird-data download, so re-running ``--download``/``--update``
+    does not burn API calls. The standalone ``--download-hotspots <CODE>``
+    always refreshes (it is the explicit fetch command).
     """
     if not key:
         raise RuntimeError(
@@ -1257,6 +1272,10 @@ def download_hotspots(data_dir: Path, codes: list[str], key: str | None = None):
     for code in codes:
         code = code.strip().upper()
         if not code:
+            continue
+        path = out_dir / f"{code}.json"
+        if skip_existing and path.is_file():
+            print(f"birdid: hotspots {code}: already present, skipped ({path})")
             continue
         url = f"{API_BASE}/ref/hotspot/{code}?fmt=json"
         try:
