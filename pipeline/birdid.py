@@ -2660,6 +2660,9 @@ class BioclipClassifier(Classifier):
                                f"'{region}'; whole tree of life (no "
                                f"prefilter) -> {result['species']} "
                                f"{result['confidence']*100:.0f}%")
+        # REGION GUARD: the whole-tree search has no regional filter, so the
+        # result is not region-verified - never a confident primary.
+        result["status"] = "low-confidence"
         return result
 
     def classify_partial_prefilter(self, image, tax, prefilter: dict) -> dict:
@@ -2724,7 +2727,8 @@ class BioclipClassifier(Classifier):
         self._report("classify", f"BioCLIP 2 model + cache ready in "
                                  f"{time.time() - t0:.0f}s")
 
-    def classify(self, image, ladder, tax, region, month, dt, force_bird=False):
+    def classify(self, image, ladder, tax, region, month, dt, force_bird=False,
+                 detector_crop=True):
         image = str(image)
 
         # --- stage 1: coarse category (one shared image encode) ---
@@ -2741,7 +2745,8 @@ class BioclipClassifier(Classifier):
             self._report("classify", f"bird:asBird - user flagged "
                                      f"{Path(image).name} as a bird; forcing "
                                      f"the bird ladder")
-            return self._classify_bird(img_feat, ladder, region, month)
+            return self._classify_bird_crop(img_feat, image, ladder, region,
+                                            month, detector_crop)
 
         coarse = self._score_names(img_feat, COARSE_LABELS, 1)
         cat_raw, coarse_conf = coarse[0]
@@ -2750,7 +2755,8 @@ class BioclipClassifier(Classifier):
 
         # --- stage 2: fine species ---
         if cat == "bird":
-            return self._classify_bird(img_feat, ladder, region, month)
+            return self._classify_bird_crop(img_feat, image, ladder, region,
+                                            month, detector_crop)
 
         # non-bird subject (landscape / person / macro ...). The bird pre-filter
         # records the coarse category cheaply and skips the full analysis, so a
@@ -2775,7 +2781,46 @@ class BioclipClassifier(Classifier):
         result["reasoning"] = (f"BioCLIP-2: subject category '{cat}' (non-bird); "
                                f"TreeOfLife species -> {result['species']} "
                                f"{result['confidence']*100:.0f}%")
+        # REGION GUARD (non-bird): a whole-tree-of-life result is NOT
+        # region-verified - the tree is searched globally with no regional
+        # filter, so e.g. a Thai rat snake can come back as an African or
+        # American species ('Oxybelis fulgidus' done 0.51). Never a confident
+        # primary: mark it low-confidence for review.
+        result["status"] = "low-confidence"
         return result
+
+    def _classify_bird_crop(self, img_feat, image, ladder, region, month,
+                            detector_crop=True):
+        """Bird-ladder classification, optionally over the detector's best crop.
+
+        The full 30MP frame, squeezed to 224x224, makes a close-up look like a
+        DIFFERENT bird (Red-bearded Bee-eater -> Olive-headed Lorikeet /
+        Red-throated Barbet). When the detector is available (and not disabled
+        with --no-detector-crop) and finds a bird box, the fine-stage softmax
+        runs on the box's CROP instead, which was measured to lift top-1
+        accuracy on close-ups (~+9pp on the bee-eater/bulbul set). Falls back
+        to the full-frame embedding when there is no detector, it is disabled,
+        or no box is found - so the detector only ever adds information."""
+        if detector_crop and not getattr(self.args, "no_detector_crop", False):
+            detector = getattr(self, "detector", None)
+            if detector is not None:
+                try:
+                    boxes = detector.detect(image)
+                except Exception:       # noqa: BLE001 - never break a run
+                    boxes = []
+                if boxes:
+                    box = boxes[0]
+                    self._report("classify",
+                                 f"bird box found (score {box['score']:.2f}); "
+                                 f"classifying the crop")
+                    crop = _crop_to_temp(Path(image), box["x"], box["y"],
+                                         box["w"], box["h"])
+                    try:
+                        crop_feat = self._encode_image(str(crop))
+                    finally:
+                        crop.unlink(missing_ok=True)
+                    return self._classify_bird(crop_feat, ladder, region, month)
+        return self._classify_bird(img_feat, ladder, region, month)
 
     def _classify_bird(self, img_feat: np.ndarray, ladder, region: str,
                        month: int) -> dict:
@@ -2798,9 +2843,16 @@ class BioclipClassifier(Classifier):
         n_stages = len(ladder)
         first_label = ladder[0][0]
         first = [s for s, _st in ladder[0][1]] or ["unknown"]
+        # base_names = the FIRST (narrowest) stage's candidate species. A
+        # winner from a WIDER tier that is not in this set is an out-of-region
+        # guess and is never emitted as a confident primary (see the guard
+        # below). A species shared with the base stage - e.g. a central /
+        # checklist bird that also lives in a wider pool - stays in-region.
+        base_names = {s.lower() for s, _st in ladder[0][1]}
         self._report("classify", f"scoring {len(first)} eBird candidates "
                                  f"({first_label})")
         best: tuple | None = None     # (score, species, alternatives, stage_i)
+        first_ranked: list | None = None
         stop_i = 0
         first_p = 0.0
         for i, (label, stage) in enumerate(ladder):
@@ -2810,6 +2862,7 @@ class BioclipClassifier(Classifier):
             p, species = ranked[0][1], ranked[0][0]
             if i == 0:
                 first_p = p
+                first_ranked = ranked
             if best is None or p > best[0]:
                 best = (p, species, [n for n, _ in ranked[1:4]], i)
             if p >= self.args.expand_threshold or i == n_stages - 1:
@@ -2822,12 +2875,43 @@ class BioclipClassifier(Classifier):
                                      f"expanding to '{nxt_label}' "
                                      f"({nxt_n} candidates)")
         p, species, alts, win_i = best
+        stop_label = ladder[stop_i][0]
+
+        # REGION GUARD: the winner came from a WIDER regional tier (a species
+        # not on the base region's list) - e.g. Olive-headed Lorikeet at 70%
+        # after TH scored < 0.35 and the ladder widened to AS-SOUTHEAST. That
+        # is an out-of-region assignment, never a confident verdict. The
+        # primary stays the base region's top scorer (whatever it is, however
+        # low), the out-of-region species is kept as an alternative, and the
+        # capture is marked low-confidence so the user reviews it instead of
+        # silently accepting a bird that does not occur there.
+        widened = (win_i > 0 and species.lower() not in base_names)
+        if widened:
+            wp, wspecies, _walts, _ = best
+            bp, bspecies = first_ranked[0][1], first_ranked[0][0]
+            alts = [n for n, _ in first_ranked[1:4] if n != bspecies]
+            if wspecies and wspecies not in alts:
+                alts.append(wspecies)
+            reasoning = (f"BioCLIP-2: bird category; top {first_p*100:.0f}% on "
+                         f"the {first_label} list below "
+                         f"{self.args.expand_threshold:.2f}, widened to "
+                         f"{stop_label} (stage {stop_i + 1}/{n_stages}); best "
+                         f"{wspecies} {wp*100:.0f}% is not on the {first_label} "
+                         f"list, so the primary stays in-region: {bspecies} "
+                         f"{bp*100:.0f}% (low confidence - review)")
+            return {
+                "species": bspecies,
+                "confidence": round(bp, 4),
+                "alternatives": alts,
+                "status": "low-confidence",
+                "reasoning": reasoning,
+            }
+
         if stop_i == 0 and win_i == 0:
             reasoning = (f"BioCLIP-2: bird category; softmax over "
                          f"{len(first)} eBird candidates "
                          f"({first_label}) -> {species} {p*100:.0f}%")
         else:
-            stop_label = ladder[stop_i][0]
             reasoning = (f"BioCLIP-2: bird category; top {first_p*100:.0f}% on "
                          f"the {first_label} list below "
                          f"{self.args.expand_threshold:.2f}, widened to "
@@ -2898,6 +2982,8 @@ class BioclipClassifier(Classifier):
                 r["reasoning"] = (f"BioCLIP-2: subject category '{cat}' "
                                   f"(non-bird, burst frame); TreeOfLife -> "
                                   f"{r['species']} {r['confidence']*100:.0f}%")
+                # REGION GUARD: whole-tree result, not region-verified.
+                r["status"] = "low-confidence"
                 results[path] = r
 
         def single(cap, feat):
@@ -3147,7 +3233,10 @@ def _classify_boxes(classifier: Classifier, primary: Path, boxes: list[dict],
             continue
         crop = _crop_to_temp(primary, box["x"], box["y"], box["w"], box["h"])
         try:
-            r = classifier.classify(crop, ladder, taxonomy, region, month, dt)
+            # detector_crop=False: the input is already the box crop - never
+            # crop a crop again.
+            r = classifier.classify(crop, ladder, taxonomy, region, month, dt,
+                                    detector_crop=False)
         finally:
             try:
                 crop.unlink()
@@ -5693,6 +5782,17 @@ def main():
                          "heavily-overlapping birds, so it is OFF by default: "
                          "without it, --multi only identifies user-drawn "
                          "boxes. Force it to get the old automatic scan back.")
+    ap.add_argument("--no-detector-crop", action="store_true",
+                    help="OPT-OUT: classify single-bird photos from the FULL "
+                         "frame instead of the detector's best bird-box crop. "
+                         "The detector crop is ON by default when the ONNX "
+                         "detector is available: it measurably improves "
+                         "close-up ID accuracy (the 30MP frame squeezed to "
+                         "224x224 makes a close-up look like a different "
+                         "bird), at a small per-photo cost (one detector "
+                         "pass + one crop encode). With --no-detector-crop "
+                         "(or when no detector is installed) the full frame "
+                         "is used, exactly as before.")
     ap.add_argument("--multi-min-confidence", type=float, default=0.55,
                     help="region 'is a bird' score threshold: a proposed "
                          "crop is only kept as a bird region when the "
@@ -6398,11 +6498,17 @@ def main():
             # --download-detector) slots in behind the same Detector interface
             # in make_detector when downloaded + onnxruntime is present.
             detector = make_detector(args, classifier)
+            # The single-bird path uses the same detector to crop-and-classify
+            # the bird box (classify(..., detector_crop=True)) - it measurably
+            # beats full-frame on close-ups. None (no ONNX model, no opt-in)
+            # simply means full-frame classification, unchanged behaviour.
+            classifier.detector = detector
             if detector is not None:
                 note = getattr(detector, "note", "")
                 if getattr(args, "multi", False) or "ONNX" in note:
-                    tui.plain_line(f"multi-bird detector: {detector.describe()} "
-                                   f"- {note} (flagged captures only)")
+                    tui.plain_line(f"detector: {detector.describe()} "
+                                   f"- {note} (single-bird close-up crop + "
+                                   f"multi-bird regions)")
             elif getattr(args, "multi", False):
                 tui.plain_line("multi-bird: no automated detector available - "
                                "only user-drawn boxes will be identified (run "

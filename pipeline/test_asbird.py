@@ -200,6 +200,10 @@ def test_classify_force_bird_routing():
             # non-bird coarse category
             return [("a photo of a mammal", 0.93)]
 
+        def _classify_bird_crop(self, feat, image, ladder, region, month,
+                                detector_crop=True):
+            return self._classify_bird(feat, ladder, region, month)
+
         def _classify_bird(self, feat, ladder, region, month):
             calls["classify_bird"].append((ladder, region, month))
             return {"species": "Coal Tit", "confidence": 0.96,
@@ -249,6 +253,10 @@ def test_classify_force_bird_wins_over_analyze_all_gate():
         def _score_names(self, feat, labels, k, **kw):
             calls["score"] += 1
             return [("a photo of a landscape", 0.95)]
+
+        def _classify_bird_crop(self, feat, image, ladder, region, month,
+                                detector_crop=True):
+            return self._classify_bird(feat, ladder, region, month)
 
         def _classify_bird(self, feat, ladder, region, month):
             calls["bird"] += 1

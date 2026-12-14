@@ -265,6 +265,15 @@ default.
   every stage is a cached-embedding softmax, so walking the ladder is nearly
   free. `--expand-threshold 0` disables widening. Regions without a table fall
   back to their `REGION_POOLS` pool as tier 1 directly.
+  **Region guard**: a winner that came from a WIDER tier (a species **not on
+  the base region's list** - e.g. Olive-headed Lorikeet at 70% for a Thailand
+  photo) is never emitted as a confident primary: the primary stays the base
+  region's top scorer, the out-of-region species is kept as an alternative,
+  the reasoning says why, and the capture is flagged `low-confidence` for
+  review. A species that also occurs in the base region (e.g. a central /
+  checklist bird) is unaffected. Whole-tree-of-life results (`--analyze-all`
+  non-bird subjects, and the no-data-region fallback) are not region-verified
+  and are likewise always flagged `low-confidence`, never `done`.
 - **Reusable species-embedding cache + one shared model**: the old code rebuilt
   BioCLIP's per-species text encodings (80 ImageNet templates, ~2.7 s/species)
   and re-loaded the model on every photo and pool expansion - the reason a
@@ -554,6 +563,60 @@ picked up on rerun, and running on a subfolder alone also writes that
 subfolder's report (its parent's index is refreshed the next time the parent is
 run). `--report <path>` still writes a flat aggregate of the current run to an
 explicit path on top of the per-folder files.
+
+## Evaluating against user confirmations (`eval_ab.py`)
+
+`eval_ab.py` measures how often the classifier's primary ID matches the species
+you confirmed in the photos (the `<bird:confirmed>` XMP field), and A/B-tests
+fix candidates against each other on the same captures. It runs the pipeline's
+own classifier, so results reflect exactly what a re-run would produce.
+
+Per capture it computes up to four variants:
+
+| variant    | input         | region ladder        |
+|------------|---------------|----------------------|
+| `full`     | full frame    | widening (TH→SEA→Asia) — reproduces a `--no-detector-crop` run |
+| `full_TH`  | full frame    | base region only      |
+| `crop`     | detector crop | widening — reproduces the default (crop-on) run |
+| `crop_TH`  | detector crop | base region only      |
+
+Each is scored against the confirmed species; the summary gives top-1 accuracy,
+top-4 recall, the detector hit rate, and per-species accuracy.
+
+```bash
+# whole tree (2612-Singapore), all confirmed species
+.venv/bin/python pipeline/eval_ab.py --root /home/felix/Pictures/Felix-Bilder/Photography/2612-Singapore
+
+# focus on the two species that were mis-ID'd most, quick sampled pass
+.venv/bin/python pipeline/eval_ab.py --root <day-folder> \
+    --targets "Red-bearded Bee-eater,Ashy Bulbul" --variants full,crop --limit 12
+
+# cache lives in --out (default ./eval_ab_results.json); re-running only
+# computes captures whose image changed or that aren't cached yet, so it is
+# cheap to re-run after confirming more photos.
+```
+
+Notes: the species-embedding cache is primed for every region the days use
+(one batched pass). The detector-crop variants use the top bird box with score
+≥ `--detect-floor` (default 0.15, well below the pipeline's production 0.55,
+so close-ups that the strict threshold would miss still get a crop); the
+summary separately reports how many captures the detector would find at 0.55.
+
+## Detector close-up crop (`--no-detector-crop`)
+
+On the default single-bird path the classifier now runs the fine stage on the
+**detector's best bird-box crop** instead of the full frame whenever the ONNX
+detector is available. A 30MP frame squeezed to 224×224 makes a close-up look
+like a DIFFERENT bird (the Red-bearded Bee-eater close-ups came back as
+Olive-headed Lorikeet / Red-throated Barbet); cropping first was measured to
+lift top-1 accuracy on those close-ups by ~9 pp (Red-bearded Bee-eater
+88 % → 97 % on 237 confirmed photos; see `eval_ab.py`), at the cost of one
+detector pass + one crop encode per photo (~1–2 s). The crop is only used when
+a bird box is found — otherwise the full frame is classified, so the detector
+only ever adds information. `--no-detector-crop` restores the always-full-frame
+behaviour; when the ONNX detector is not installed the full frame is used
+automatically. The detector also still powers automated multi-bird region
+proposal for flagged captures (unchanged).
 
 ## Data
 
