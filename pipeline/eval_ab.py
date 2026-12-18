@@ -49,7 +49,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import birdid as B  # the pipeline module itself
 
-DATA = Path(os.environ.get("BIRDID_DATA", "/data/offline-data/bird"))
+# repo root (resolved, not hardcoded) so the eval works from any checkout location
+DATA = Path(os.environ.get("BIRDID_DATA", str(Path(__file__).resolve().parent.parent)))
 
 # --- helpers ---------------------------------------------------------------
 
