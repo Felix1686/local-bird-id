@@ -612,6 +612,63 @@ def run():
               and _dwc_taxon("family") == "Phalacrocoracidae",
               f"order={_dwc_taxon('order')!r} family={_dwc_taxon('family')!r}")
 
+        print("\n== G1b: a confirmed bird overrides a stale non-bird dwc ladder ==")
+        # The Common Raven mis-sort: an early coarse pass pinned the black bird
+        # as an insect, leaving a dwc:Taxon ladder {Animalia / Arthropoda /
+        # Insecta} in the sidecar. Confirming the bird species must NOT carry
+        # that stale ladder into the dwc mirror — a species resolvable in the
+        # eBird taxonomy is ALWAYS a bird, so kingdom/phylum/class become
+        # Animalia / Chordata / Aves regardless of the residue.
+        rroot = root / "g1b"
+        rroot.mkdir()
+        rv = rroot / "raven.xmp"
+        birdid.write_sidecar(rv, {"species": "Great Cormorant",
+                                  "scientific": "Phalacrocorax carbo",
+                                  "confidence": 0.93, "alternatives": []},
+                             "EUROPE", 11, datetime(2026, 11, 21), "done",
+                             type("C", (), {"dc_fields": False}))
+        # Overlay the stale coarse insect partial-pin ladder (what a run that
+        # mis-pinned the bird as an insect would have left behind).
+        birdid._set_partial(rv, "Insect",
+                            ladder=birdid.GROUP_LADDERS["insect"]["ladder"])
+        pre = birdid._xmp_tree(rv)
+        def _pre(tag):
+            el = birdid._find(pre, f"//dwc:Taxon/dwc:{tag}")
+            return el[0].text.strip() if el and el[0].text else ""
+        check("stale insect ladder present before the confirm",
+              _pre("class") == "Insecta" and _pre("phylum") == "Arthropoda",
+              f"class={_pre('class')!r} phylum={_pre('phylum')!r}")
+        trv, srv, _ = birdid.run_confirm(rroot, "raven", "Great Cormorant",
+                                         False, manifest, TAX,
+                                         taxonomy_path=v23)
+        check("confirm of the bird species touched 1", trv == 1, f"touched={trv}")
+        rvx = birdid._xmp_tree(rv)
+        def _rv(tag):
+            el = birdid._find(rvx, f"//dwc:Taxon/dwc:{tag}")
+            return el[0].text.strip() if el and el[0].text else ""
+        check("confirm forces the canonical bird top ranks over a stale ladder",
+              _rv("kingdom") == "Animalia" and _rv("phylum") == "Chordata"
+              and _rv("class") == "Aves",
+              f"kingdom={_rv('kingdom')!r} phylum={_rv('phylum')!r} "
+              f"class={_rv('class')!r}")
+        # The non-bird counterpart: a Human / Homo sapiens group confirm must
+        # STILL keep its own Mammalia ladder — never forced into Aves.
+        hum = rroot / "human.xmp"
+        birdid.write_sidecar(hum, {"species": "Mallard", "confidence": 0.5,
+                                   "alternatives": [], "reasoning": "whole"},
+                             "EUROPE", 11, datetime(2026, 11, 21), "done",
+                             type("C", (), {"dc_fields": False}))
+        th, sh, _ = birdid.run_confirm(rroot, "human", "Homo sapiens",
+                                       False, manifest, TAX, taxonomy_path=v23)
+        check("Human group confirm touched 1", th == 1, f"touched={th}")
+        hx = birdid._xmp_tree(hum)
+        def _hu(tag):
+            el = birdid._find(hx, f"//dwc:Taxon/dwc:{tag}")
+            return el[0].text.strip() if el and el[0].text else ""
+        check("Human group confirm keeps its Mammalia ladder (not forced Aves)",
+              _hu("kingdom") == "Animalia" and _hu("class") == "Mammalia",
+              f"kingdom={_hu('kingdom')!r} class={_hu('class')!r}")
+
         # A per-region confirm with the taxonomy file must write order/family
         # into that region's own ladder (the per-bird dwc equivalent).
         gmulti = groot / "dwc_multi.xmp"

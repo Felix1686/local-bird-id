@@ -133,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.2.0"
+PIPELINE_VERSION = "1.3.0"
 
 
 def _git_commit_short() -> str | None:
@@ -4647,8 +4647,51 @@ class _UpgradeReport:
             self.skip_lines.append((path, text))
 
 
+def _bird_tax_fix(tree, hierarchy) -> dict | None:
+    """The canonical bird top ranks for a CONFIRMED sidecar, or None when it is
+    not a confirmed eBird-resolvable bird.
+
+    Evidence of bird-ness: the sidecar must carry ``bird:confirmed`` (a real
+    user verdict — that tag is the source of truth and is never touched here)
+    AND a scientific name (dwc:Taxon > dwc:scientificName, falling back to
+    bird:scientificName) that resolves in the eBird taxonomy hierarchy. When
+    both hold, the species IS a bird and its DarwinCore top ranks must be
+    Animalia / Chordata / Aves; that ladder is returned. Otherwise (no
+    confirmation, no name, or a non-bird like a mammal/human) returns None —
+    the repair never asserts a non-bird. Only inspects the dwc block and the
+    bird:scientificName provenance field. ``tree`` is the whole XMP root, so a
+    dwc block living in its own rdf:Description is found too."""
+    if not [el for el in _find(tree, "//bird:confirmed")
+            if el.text and el.text.strip()]:
+        return None
+    sci = ""
+    tax_els = _find(tree, "//dwc:Taxon")
+    if tax_els:
+        el = tax_els[0].find(f"{{{DWC_NS}}}scientificName")
+        if el is not None and el.text and el.text.strip():
+            sci = el.text.strip()
+    if not sci:
+        for el in _find(tree, "//bird:scientificName"):
+            if el.text and el.text.strip():
+                sci = el.text.strip()
+                break
+    if not sci or sci.lower() not in hierarchy:
+        return None
+    return {"kingdom": "Animalia", "phylum": "Chordata", "class": "Aves"}
+
+
+def _bird_tax_rank_el(tree, rank):
+    """The first dwc Taxon's element for ``rank`` (kingdom/phylum/class), or
+    None when there is no dwc block (a missing ladder is never added)."""
+    tax_els = _find(tree, "//dwc:Taxon")
+    if not tax_els:
+        return None
+    return tax_els[0].find(f"{{{DWC_NS}}}{rank}")
+
+
 def upgrade_sidecars(root: Path, data_dir: Path | None = None,
-                     report=None, nearby_window: timedelta | None = None
+                     report=None, nearby_window: timedelta | None = None,
+                     repair_taxonomy: bool = False
                      ) -> tuple[int, int]:
     """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
 
@@ -4683,11 +4726,26 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
     "unreadable" (parse failure), "write-error" and "nothing-to-write" — and
     the non-trivial ones are reported per file.
 
+    ``repair_taxonomy`` (opt-in, default False) additionally corrects the
+    DarwinCore taxonomy of CONFIRMED birds: when a sidecar carries
+    ``bird:confirmed`` and its scientific name resolves in the eBird taxonomy
+    (i.e. the species IS a bird), the dwc Taxon's kingdom/phylum/class are
+    forced to the canonical Animalia/Chordata/Aves. It corrects only
+    present-but-wrong values and NEVER touches ``bird:confirmed`` (which stays
+    the source of truth) or any other field. Deliberately off by default so a
+    plain upgrade run never changes taxonomy unless asked to.
+
     Returns ``(upgraded, skipped)``.
     """
     current = _version_tuple(PIPELINE_VERSION)
     upgraded = 0
     skipped = 0
+    # Bird-ness evidence for the opt-in taxonomy repair: the eBird hierarchy
+    # (sci name -> order/family) is loaded once when repair was requested; a
+    # name resolving there is a bird. Without it (no taxonomy file) the repair
+    # has no evidence and simply does nothing.
+    tax_path = find_taxonomy(data_dir) if repair_taxonomy else None
+    hierarchy = load_taxonomy_hierarchy(tax_path) if tax_path else {}
 
     def _skip(sidecar: Path, reason: str, detail: str = ""):
         nonlocal skipped
@@ -4776,7 +4834,20 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             cur_lat = desc.find(f"{{{EXIF_NS}}}GPSLatitude")
             gps_changes = (gps_src in _GPS_SOURCES and lat_s is not None
                            and (cur_lat is None or (cur_lat.text or "") != lat_s))
-            if not (_version_tuple(ver) < current or time_changes or gps_changes):
+            # Would the opt-in DarwinCore taxonomy repair change anything? Only
+            # a present-but-different kingdom/phylum/class is corrected (a
+            # missing dwc ladder is left as it is, and bird:confirmed is never
+            # touched).
+            tax_fix = _bird_tax_fix(tree, hierarchy) if hierarchy else None
+            tax_changes = False
+            if tax_fix:
+                tax_changes = any(
+                    (lambda el: el is not None
+                     and (el.text or "").strip() != want)(
+                        _bird_tax_rank_el(tree, rank))
+                    for rank, want in tax_fix.items())
+            if not (_version_tuple(ver) < current or time_changes or gps_changes
+                    or tax_changes):
                 _skip(sidecar, "already-current")
                 continue
             # Write: time, GPS/geolocation/hotspot, version.
@@ -4804,6 +4875,15 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             if ver != PIPELINE_VERSION:
                 _set_text(desc, "pipelineVersion", BIRD_NS, PIPELINE_VERSION)
                 changed = True
+            # Opt-in DarwinCore taxonomy repair: force the canonical bird top
+            # ranks on present-but-wrong dwc values only. bird:confirmed and
+            # every other field are untouched.
+            if tax_fix:
+                for rank, want in tax_fix.items():
+                    el = _bird_tax_rank_el(tree, rank)
+                    if el is not None and (el.text or "").strip() != want:
+                        el.text = want
+                        changed = True
             if changed:
                 _write_xmp(sidecar, tree)
                 upgraded += 1
@@ -4889,7 +4969,7 @@ def _load_taxonomy_hierarchy_uncached(path: Path | None) -> dict[str, tuple[str,
 
 def _set_dwc_mirror(desc, *, species, scientific="", photographer="",
                     order="", family="", verbatim="", group_ladder=None,
-                    partial=False, freeze=True):
+                    partial=False, freeze=True, bird=False):
     """Write (or, with ``species=None``, clear) the DarwinCore mirror of a
     user confirmation, as the standard ExifTool-readable nested block:
 
@@ -4964,12 +5044,14 @@ def _set_dwc_mirror(desc, *, species, scientific="", photographer="",
     # else ("Cat" is a ToL label, not in eBird) is NEVER asserted to be a bird:
     # keep the user-confirmed group ladder (from the partial pin — a coarse
     # class-only group OR an "other" rank like the order Squamata), or write no
-    # class at all. A group ladder that already carries a kingdom (a coarse
-    # group confirmed with a complete species — Human / Homo sapiens) wins over
-    # the Aves default too: user-confirmed taxonomy is monotonic, and Human is
-    # not a bird. (For a bird species without such a ladder, Aves stands.)
+    # class at all. A group ladder that already carries a kingdom wins over the
+    # Aves default ONLY for non-birds (Human / Homo sapiens — a complete
+    # species that is deliberately not a bird); a species that resolves in the
+    # eBird taxonomy is ALWAYS a bird, so `bird` forces the canonical top three
+    # ranks over any stale ladder (e.g. an insect group pin left by an earlier
+    # coarse pass — the confirmation's dwc mirror must not carry a wrong class).
     gl = group_ladder or {}
-    if scientific and not gl.get("kingdom"):
+    if scientific and (bird or not gl.get("kingdom")):
         ladder = {"kingdom": "Animalia", "phylum": "Chordata", "class": "Aves",
                   "order": order, "family": family, "genus": ""}
     else:
@@ -5000,7 +5082,8 @@ def _set_dwc_mirror(desc, *, species, scientific="", photographer="",
 def _set_confirmed(sidecar: Path, species: str | None, scientific: str = "",
                    *, photographer: str = "", order: str = "", family: str = "",
                    verbatim: str = "", ladder: dict | None = None,
-                   avibase_id: str = "", avibase_url: str = ""):
+                   avibase_id: str = "", avibase_url: str = "",
+                   bird: bool = False):
     """Set (or, with ``species=None``, clear) the user-confirmation flag on a
     sidecar, preserving every other element (foreign fields included).
 
@@ -5076,7 +5159,8 @@ def _set_confirmed(sidecar: Path, species: str | None, scientific: str = "",
         _set_text(desc, "status", BIRD_NS, "done")
         _set_dwc_mirror(desc, species=species, scientific=scientific,
                         photographer=photographer, order=order, family=family,
-                        verbatim=verbatim, group_ladder=group_ladder)
+                        verbatim=verbatim, group_ladder=group_ladder,
+                        bird=bird)
     _canonicalize_desc(desc)
     _write_xmp(sidecar, root)
 
@@ -5307,9 +5391,12 @@ def run_confirm(root: Path, photo: str | None, species: str | None,
                 # ladder reaches genus + epithet), so it is a FULL confirmation,
                 # not a partial: the whole taxonomic tree is pinned and the
                 # record is frozen, exactly like confirming a real species.
+                # bird=False: Homo sapiens is deliberately not a bird, so the
+                # group ladder (Mammalia) must win over the Aves default.
                 _set_confirmed(sidecar, group["label"], group_scientific,
                                photographer=photographer,
-                               verbatim=group["verbatim"], ladder=group["ladder"])
+                               verbatim=group["verbatim"], ladder=group["ladder"],
+                               bird=False)
                 m = manifest.setdefault(str(sidecar), {})
                 m["confirmed"] = group["label"]
                 notes.append(f"  {rel}: confirmed as '{group['label']}' "
@@ -5334,10 +5421,16 @@ def run_confirm(root: Path, photo: str | None, species: str | None,
             avibase_url = avibase_url_for(avibase_sci, avibase_common,
                                           scientific, species_norm)
             avibase_id = avibase_url[len(AVIBASE_URL):] if avibase_url else ""
+            # A scientific name only resolves here for species in the eBird
+            # taxonomy — and every one of those is a bird, so its dwc mirror
+            # must carry the canonical top ranks even if a stale coarse pin
+            # (e.g. an insect group ladder) is sitting in the sidecar.
+            bird = bool(scientific and scientific.lower() in hier)
             _set_confirmed(sidecar, species_norm, scientific,
                            photographer=photographer, order=order, family=family,
                            verbatim=verbatim,
-                           avibase_id=avibase_id, avibase_url=avibase_url)
+                           avibase_id=avibase_id, avibase_url=avibase_url,
+                           bird=bird)
             m = manifest.setdefault(str(sidecar), {})
             m["confirmed"] = species_norm
             notes.append(f"  {rel}: confirmed as '{species_norm}'"
@@ -6623,7 +6716,17 @@ def main():
                          "capture time exif:DateTimeOriginal from the photo's "
                          "EXIF and bumps bird:pipelineVersion. Safe on "
                          "user-confirmed sidecars - only the capture time + "
-                         "version are touched, never a verdict.")
+                         "version are touched, never a verdict. Combine with "
+                         "--repair-taxonomy to also correct wrong dwc bird ranks.")
+    ap.add_argument("--repair-taxonomy", action="store_true",
+                    help="with --upgrade-sidecars only (OPT-IN, off by default): "
+                         "also correct the DarwinCore top ranks of CONFIRMED "
+                         "birds - when a sidecar's confirmed species resolves in "
+                         "the eBird taxonomy, its dwc:kingdom/phylum/class are "
+                         "forced to Animalia/Chordata/Aves. Strictly DarwinCore: "
+                         "bird:confirmed is never touched and stays the source "
+                         "of truth. Deliberately opt-in so a plain upgrade run "
+                         "never changes taxonomy unless asked to.")
 
     # --- user-confirmation commands (needs a photo folder) ---
     ap.add_argument("--confirm", metavar="SPECIES", default=None,
@@ -6912,11 +7015,15 @@ def main():
         report = _UpgradeReport()
         report.plain_line(f"birdid: upgrading bird sidecars under {root} to "
                           f"pipeline {PIPELINE_VERSION}")
+        if args.repair_taxonomy:
+            report.plain_line("birdid:   --repair-taxonomy ON: correcting the "
+                              "DarwinCore top ranks of confirmed birds")
         nearby_window = timedelta(minutes=args.gps_window_minutes) \
             if args.gps_window_minutes > 0 else None
         upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir),
                                              report=report,
-                                             nearby_window=nearby_window)
+                                             nearby_window=nearby_window,
+                                             repair_taxonomy=args.repair_taxonomy)
         line = (f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
                 f"{PIPELINE_VERSION}")
         if skipped:

@@ -618,6 +618,102 @@ def run():
         check("progress fired across scan/exif/upgrade phases",
               {"scan", "exif", "upgrade"} <= stages, str(stages))
 
+    print("\n== upgrade_sidecars: --repair-taxonomy (opt-in dwc fix) ==")
+    with tempfile.TemporaryDirectory(prefix="birdid-upgtax-") as tmpd:
+        tmp = Path(tmpd)
+        # A data dir carrying the Clements v2026 checklist (what find_taxonomy
+        # picks up), so the repair has bird-ness evidence for "Corvus corax".
+        tdir = tmp / "taxdata"; tdir.mkdir()
+        (tdir / birdid.TAXONOMY_2026).write_text(
+            "category,English name,scientific name,order,family\n"
+            "species,Common Raven,Corvus corax,Passeriformes,Corvidae\n",
+            encoding="utf-8")
+        from lxml import etree  # noqa: E402
+        rdf = birdid._nsmap()["rdf"]
+
+        def _write_raven(sidecar, *, confirmed="Common Raven",
+                         scientific="Corvus corax", wrong=True, cls=None):
+            """A confirmed bird sidecar (current version, no sibling photo) whose
+            dwc Taxon carries either the wrong (insect) ladder or the right one."""
+            birdid.write_sidecar(sidecar, {"species": confirmed or "Common Raven",
+                                           "confidence": 1.0, "alternatives": [],
+                                           "reasoning": "whole"},
+                                 "DE", 11, datetime(2026, 11, 21, 8, 0, 0),
+                                 "done", Cfg())
+            tree = birdid._xmp_tree(sidecar)
+            desc = birdid._find(tree, "//rdf:Description")[0]
+            if confirmed:
+                birdid._set_text(desc, "confirmed", birdid.BIRD_NS, confirmed)
+            birdid._set_text(desc, "scientificName", birdid.BIRD_NS, scientific)
+            birdid._set_text(desc, "pipelineVersion", birdid.BIRD_NS,
+                             birdid.PIPELINE_VERSION)
+            tax = etree.SubElement(desc, f"{{{birdid.DWC_NS}}}Taxon")
+            tax.set(f"{{{rdf}}}parseType", "Resource")
+            use_cls = cls if cls is not None else ("Insecta" if wrong else "Aves")
+            ranks = [("kingdom", "Animalia"),
+                     ("phylum", "Arthropoda" if wrong else "Chordata"),
+                     ("class", use_cls),
+                     ("order", "Passeriformes"), ("family", "Corvidae"),
+                     ("genus", "Corvus")]
+            for rank, val in ranks:
+                etree.SubElement(tax, f"{{{birdid.DWC_NS}}}{rank}").text = val
+            etree.SubElement(tax, f"{{{birdid.DWC_NS}}}scientificName").text = \
+                scientific
+            birdid._write_xmp(sidecar, tree)
+
+        bad = tmp / "R1.xmp"
+        _write_raven(bad, wrong=True)
+        up0, _ = birdid.upgrade_sidecars(tmp, tdir)
+        check("without the opt-in a wrong-ladder confirmed bird is a no-op",
+              up0 == 0, f"upgraded={up0}")
+        t = birdid._xmp_tree(bad)
+        check("wrong ladder untouched when repair is not requested",
+              birdid._find(t, "//dwc:Taxon/dwc:class/text()") == ["Insecta"],
+              str(birdid._find(t, "//dwc:Taxon/dwc:class/text()")))
+        up, sk = birdid.upgrade_sidecars(tmp, tdir, repair_taxonomy=True)
+        check("with the opt-in the wrong-ladder raven is upgraded",
+              up == 1, f"upgraded={up} skipped={sk}")
+        t = birdid._xmp_tree(bad)
+        check("repair forces kingdom/phylum/class to the canonical bird ladder",
+              birdid._find(t, "//dwc:Taxon/dwc:kingdom/text()") == ["Animalia"]
+              and birdid._find(t, "//dwc:Taxon/dwc:phylum/text()") == ["Chordata"]
+              and birdid._find(t, "//dwc:Taxon/dwc:class/text()") == ["Aves"],
+              f"class={birdid._find(t, '//dwc:Taxon/dwc:class/text()')}")
+        check("repair keeps order/family/genus + scientificName",
+              birdid._find(t, "//dwc:Taxon/dwc:order/text()") == ["Passeriformes"]
+              and birdid._find(t, "//dwc:Taxon/dwc:family/text()") == ["Corvidae"]
+              and birdid._find(t, "//dwc:Taxon/dwc:genus/text()") == ["Corvus"]
+              and birdid._find(t, "//dwc:Taxon/dwc:scientificName/text()")
+              == ["Corvus corax"])
+        check("repair never touches bird:confirmed (the source of truth)",
+              birdid._find(t, "//bird:confirmed/text()") == ["Common Raven"])
+        up2, _ = birdid.upgrade_sidecars(tmp, tdir, repair_taxonomy=True)
+        check("second repair run is a no-op (already current)",
+              up2 == 0, f"upgraded={up2}")
+
+        # bird:confirmed is the evidence: without it (a stale suggestion /
+        # partial) the wrong ladder is left alone even with a resolvable name.
+        unconf = tmp / "R2.xmp"
+        _write_raven(unconf, confirmed="", scientific="Corvus corax", wrong=True)
+        up3, _ = birdid.upgrade_sidecars(tmp, tdir, repair_taxonomy=True)
+        check("a non-confirmed sidecar is not taxonomy-repaired",
+              up3 == 0, f"upgraded={up3}")
+        t = birdid._xmp_tree(unconf)
+        check("non-confirmed wrong ladder left as-is",
+              birdid._find(t, "//dwc:Taxon/dwc:class/text()") == ["Insecta"])
+
+        # A confirmed NON-bird (Human) is never forced into Aves.
+        hum = tmp / "R3.xmp"
+        _write_raven(hum, confirmed="Human", scientific="Homo sapiens",
+                     wrong=False, cls="Mammalia")
+        up4, _ = birdid.upgrade_sidecars(tmp, tdir, repair_taxonomy=True)
+        check("a confirmed non-bird is not taxonomy-repaired (not in eBird)",
+              up4 == 0, f"upgraded={up4}")
+        t = birdid._xmp_tree(hum)
+        check("Human keeps its Mammalia ladder",
+              birdid._find(t, "//dwc:Taxon/dwc:kingdom/text()") == ["Animalia"]
+              and birdid._find(t, "//dwc:Taxon/dwc:class/text()") == ["Mammalia"])
+
     print("\n============================================")
     if FAILURES:
         print(f"RESULT: {len(FAILURES)} FAILED: {', '.join(FAILURES)}")
