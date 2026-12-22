@@ -132,7 +132,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.0.3"
+PIPELINE_VERSION = "1.1.0"
 
 
 def _git_commit_short() -> str | None:
@@ -282,6 +282,12 @@ DWC_NS = "http://rs.tdwg.org/dwc/index.htm"
 # generic XMP tools read the boxes even though the per-bird candidate lists
 # live in the bird: namespace.
 MWG_RS_NS = "http://www.metadataworkinggroup.com/schemas/regions/"
+# The EXIF namespace for the DEFINITIVE capture time. birdid writes the capture
+# time twice: bird:datetime = the naive LOCAL wall-clock time (display + local
+# day grouping, what the camera showed), and exif:DateTimeOriginal = the
+# self-describing value with its UTC offset (see capture_datetime_utc), the
+# standard tag any XMP tool can normalize to UTC.
+EXIF_NS = "http://ns.adobe.com/exif/1.0/"
 
 # The controlled vocabulary value birdid writes for the confirmation status.
 # Not in the canonical HISPID/ABCD integer list, but the convention for exactly
@@ -729,11 +735,18 @@ def avibase_url_for(by_sci: dict[str, str], by_common: dict[str, str],
 # --------------------------------------------------------------------------
 
 def read_exif(path: Path) -> dict:
-    """lat/lon (signed decimals) + capture datetime via exiftool."""
+    """lat/lon (signed decimals) + capture datetime via exiftool.
+
+    ``datetime`` is the NAIVE local wall-clock capture time (DateTimeOriginal,
+    CreateDate as fallback). ``datetime_utc`` is the DEFINITIVE capture time as
+    a self-describing ISO-8601 string (local time + offset, or ``...Z`` when
+    derived from GPS) — see ``capture_datetime_utc``; None when no timezone
+    evidence exists (the capture time then stays naive in ``bird:datetime``)."""
     cmd = ["exiftool", "-json", "-n",
            "-GPSLatitude", "-GPSLongitude",
            "-GPSLatitudeRef", "-GPSLongitudeRef",
            "-DateTimeOriginal", "-CreateDate",
+           "-OffsetTimeOriginal", "-GPSDateTime",
            str(path)]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
@@ -754,7 +767,9 @@ def read_exif(path: Path) -> dict:
                 break
             except ValueError:
                 continue
-    return {"lat": lat, "lon": lon, "datetime": dt}
+    return {"lat": lat, "lon": lon, "datetime": dt,
+            "datetime_utc": capture_datetime_utc(dt, d.get("OffsetTimeOriginal"),
+                                                 d.get("GPSDateTime"))}
 
 
 def _gps(d: dict, val_tag: str, ref_tag: str):
@@ -769,6 +784,56 @@ def _gps(d: dict, val_tag: str, ref_tag: str):
     if ref in ("S", "W", "South", "West"):
         val = -abs(val)
     return val
+
+
+def _parse_exif_offset(raw) -> timedelta | None:
+    """EXIF OffsetTimeOriginal ("+01:00", "+0100", "-05") -> timedelta, or None."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    sign = 1
+    if s[0] in "+-":
+        if s[0] == "-":
+            sign = -1
+        s = s[1:]
+    s = s.replace(":", "")
+    if len(s) == 4 and s.isdigit():
+        return sign * timedelta(hours=int(s[:2]), minutes=int(s[2:]))
+    if len(s) == 2 and s.isdigit():
+        return sign * timedelta(hours=int(s))
+    return None
+
+
+def capture_datetime_utc(dt: datetime | None, offset_raw, gps_raw) -> str | None:
+    """The capture's DEFINITIVE date/time as a self-describing ISO-8601 string,
+    or None when no timezone evidence exists.
+
+    EXIF ``DateTimeOriginal`` is a naive local wall-clock time (no timezone), so
+    on its own it is ambiguous. This resolves it:
+
+      * ``OffsetTimeOriginal`` present -> the local time plus its offset, e.g.
+        ``2026-11-21T15:29:41+01:00`` (any consumer can normalize to UTC by
+        subtracting the offset);
+      * else ``GPSDateTime`` (an absolute UTC ``...Z``) -> ``2026-11-21T14:29:41Z``;
+      * else -> None: keep the naive local time in ``bird:datetime`` and write no
+        ``exif:DateTimeOriginal`` (a naive standard tag would be just as
+        ambiguous as the bird field).
+    """
+    if dt is None:
+        return None
+    off = _parse_exif_offset(offset_raw)
+    if off is not None:
+        total = int(off.total_seconds())
+        sign = "+" if total >= 0 else "-"
+        total = abs(total)
+        return (dt.strftime("%Y-%m-%dT%H:%M:%S")
+                + f"{sign}{total // 3600:02d}:{(total % 3600) // 60:02d}")
+    g = str(gps_raw or "").strip().replace("T", " ").replace("Z", "")
+    try:
+        gdt = datetime.strptime(g[:19], "%Y:%m:%d %H:%M:%S")
+    except ValueError:
+        return None
+    return gdt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def region_for(lat, lon, default: str) -> str:
@@ -790,7 +855,8 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
     cmd = ["exiftool", "-json", "-n",
            "-GPSLatitude", "-GPSLongitude",
            "-GPSLatitudeRef", "-GPSLongitudeRef",
-           "-DateTimeOriginal", "-CreateDate"] + [str(p) for p in paths]
+           "-DateTimeOriginal", "-CreateDate",
+           "-OffsetTimeOriginal", "-GPSDateTime"] + [str(p) for p in paths]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=300).stdout
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
@@ -812,7 +878,9 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
                     break
                 except ValueError:
                     continue
-        meta_map[src] = {"lat": lat, "lon": lon, "datetime": dt}
+        meta_map[src] = {"lat": lat, "lon": lon, "datetime": dt,
+                         "datetime_utc": capture_datetime_utc(
+                             dt, d.get("OffsetTimeOriginal"), d.get("GPSDateTime"))}
     return meta_map
 
 
@@ -3508,6 +3576,7 @@ def _xmp_tree(sidecar: Path):
     etree.register_namespace("bird", BIRD_NS)
     etree.register_namespace("dwc", DWC_NS)
     etree.register_namespace("mwg-rs", MWG_RS_NS)
+    etree.register_namespace("exif", EXIF_NS)
     parser = etree.XMLParser(remove_blank_text=False, recover=True)
     if sidecar.exists():
         try:
@@ -3562,6 +3631,7 @@ def _nsmap():
         "bird": BIRD_NS,
         "dwc": DWC_NS,
         "mwg-rs": MWG_RS_NS,
+        "exif": EXIF_NS,
     }
 
 
@@ -3709,7 +3779,7 @@ _XMP_DESC_ORDER = [
     ("bird", "topSpecies"), ("bird", "scientificName"),
     ("bird", "avibaseId"), ("bird", "avibaseUrl"), ("bird", "topConfidence"),
     ("bird", "confirmed"), ("bird", "status"), ("bird", "pipelineVersion"), ("bird", "region"),
-    ("bird", "month"), ("bird", "datetime"), ("bird", "reasoning"),
+    ("bird", "month"), ("bird", "datetime"), ("exif", "DateTimeOriginal"), ("bird", "reasoning"),
     ("bird", "multiBird"), ("bird", "birdCount"), ("bird", "regions"),
     ("mwg-rs", "Regions"),
     ("bird", "dcOwned"), ("bird", "error"), ("dc", "description"), ("dc", "subject"),
@@ -3832,14 +3902,22 @@ def sidecar_frozen(sidecar: Path) -> bool:
 
 def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
                   dt: datetime, status: str, cfg, error: str = None, scientific: str = "",
-                  avibase_url: str = "", avibase_id: str = "", regions: list | None = None):
+                  avibase_url: str = "", avibase_id: str = "", regions: list | None = None,
+                  dt_utc: str | None = None):
     """Create/merge an XMP sidecar at `sidecar`. Originals are never touched.
 
     ``regions`` (optional) is the per-bird list of a MULTI-BIRD capture: each
     entry a normalized box + that bird's own ranked candidate list, written as
     bird:regions (+ bird:birdCount/bird:multiBird) and mirrored to the standard
     mwg-rs:Regions boxes (see ``_set_regions``). The primary bird:species /
-    topSpecies fields stay the whole-image result for compatibility."""
+    topSpecies fields stay the whole-image result for compatibility.
+
+    ``dt_utc`` (optional) is the DEFINITIVE capture time from
+    ``capture_datetime_utc`` (a self-describing ISO-8601 string with its offset
+    or ``...Z``). When set it is written as the standard ``exif:DateTimeOriginal``
+    alongside the naive local ``bird:datetime``; when None (a photo whose EXIF
+    carries no timezone evidence) no ``exif:DateTimeOriginal`` is written — the
+    local time alone stays authoritative."""
     from lxml import etree
     preexisted = sidecar.exists()
     root = _xmp_tree(sidecar)
@@ -3961,6 +4039,17 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
         _set_text(desc, "month", BIRD_NS, f"{month:02d}")
         if dt:
             _set_text(desc, "datetime", BIRD_NS, dt.strftime("%Y-%m-%d %H:%M:%S"))
+        # The DEFINITIVE capture time (self-describing ISO-8601 with its offset,
+        # or Z when derived from GPS) as the standard exif:DateTimeOriginal —
+        # any tool can normalize it to UTC, so the photos never need a re-read
+        # for the correct time. Managed here: a re-run that no longer resolves a
+        # definitive time drops the stale value rather than leaving a lie.
+        for d in descs:
+            for el in list(d):
+                if el.tag == f"{{{EXIF_NS}}}DateTimeOriginal":
+                    d.remove(el)
+        if dt_utc:
+            _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
 
         # A MULTI-BIRD capture (a --multi run produced `regions`, OR the
         # capture is flagged multi and this is a single-bird re-run) stores NO
@@ -4074,6 +4163,83 @@ def _photo_for_sidecar(sidecar: Path) -> Path | None:
         if p.suffix.lower() in VIEWABLE_EXTS:
             return p
     return cands[0]
+
+
+def _version_tuple(v: str) -> tuple[int, ...]:
+    """'1.10.2' -> (1, 10, 2) for numeric comparison (a naive string '<'
+    would mis-order e.g. 1.9.0 vs 1.10.0)."""
+    out = []
+    for part in str(v or "").split("."):
+        try:
+            out.append(int(part))
+        except ValueError:
+            out.append(0)
+    return tuple(out)
+
+
+def upgrade_sidecars(root: Path) -> tuple[int, int]:
+    """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
+
+    A sidecar needs upgrading when it carries bird data AND was written by an
+    older pipeline (``bird:pipelineVersion`` < the current one) OR is missing
+    the definitive capture-time field (``exif:DateTimeOriginal``). For each
+    such sidecar the sibling photo's EXIF is re-read and ``exif:DateTimeOriginal``
+    is (re)written, then ``bird:pipelineVersion`` is bumped to the current value.
+
+    FROZEN-SAFE: a user-confirmed sidecar is never rewritten by a normal run
+    (``write_sidecar`` early-returns), but this EXPLICIT upgrade pass writes only
+    the capture-time field + pipelineVersion on it — never a verdict or an
+    identification. Capture time is a fixed fact the confirmation did not set,
+    and the version bump is what stops the pass re-processing the same files
+    forever. A sidecar that cannot be read or has no sibling photo is skipped,
+    never fatal.
+
+    Returns ``(upgraded, skipped)``.
+    """
+    current = _version_tuple(PIPELINE_VERSION)
+    upgraded = 0
+    skipped = 0
+    for sidecar in sorted(root.rglob("*.xmp")):
+        try:
+            tree = _xmp_tree(sidecar)
+            descs = _find(tree, "//rdf:Description")
+            if not descs:
+                skipped += 1
+                continue
+            desc = descs[0]
+            ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
+            ver = (ver_el.text or "").strip() if ver_el is not None else ""
+            has_bird = any(el.tag.startswith(f"{{{BIRD_NS}}}")
+                           for el in desc)
+            has_exif_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal") is not None
+            if not (has_bird and (_version_tuple(ver) < current or not has_exif_dt)):
+                skipped += 1
+                continue
+            photo = _photo_for_sidecar(sidecar)
+            meta = read_exif(photo) if photo else {}
+            dt_utc = meta.get("datetime_utc")
+            old_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal")
+            changed = False
+            if dt_utc:
+                if old_dt is None or (old_dt.text or "") != dt_utc:
+                    _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
+                    changed = True
+            elif old_dt is not None:
+                # The photo no longer resolves a definitive time: drop the stale
+                # value instead of keeping a field that no longer matches EXIF.
+                desc.remove(old_dt)
+                changed = True
+            if ver != PIPELINE_VERSION:
+                _set_text(desc, "pipelineVersion", BIRD_NS, PIPELINE_VERSION)
+                changed = True
+            if changed:
+                _write_xmp(sidecar, tree)
+                upgraded += 1
+            else:
+                skipped += 1
+        except Exception:  # noqa: BLE001 - one bad sidecar must not abort the pass
+            skipped += 1
+    return upgraded, skipped
 
 
 def read_artist(path: Path | None) -> str:
@@ -5872,6 +6038,13 @@ def main():
     ap.add_argument("--no-tui", action="store_true", help="plain log output, no fullscreen UI")
     ap.add_argument("--list-candidates", action="store_true",
                     help="print candidate counts per region/month and exit")
+    ap.add_argument("--upgrade-sidecars", action="store_true",
+                    help="bring every bird XMP sidecar under the folder up to "
+                         "the current pipeline version: (re)writes the definitive "
+                         "capture time exif:DateTimeOriginal from the photo's "
+                         "EXIF and bumps bird:pipelineVersion. Safe on "
+                         "user-confirmed sidecars - only the capture time + "
+                         "version are touched, never a verdict.")
 
     # --- user-confirmation commands (needs a photo folder) ---
     ap.add_argument("--confirm", metavar="SPECIES", default=None,
@@ -6151,6 +6324,17 @@ def main():
                           "(mixed-case <base>.xmp)")
             except Exception as e:
                 print(f"  note: sidecar consolidation skipped: {e}")
+
+    # --- sidecar upgrade to the current pipeline version (no model run) ---
+    if args.upgrade_sidecars:
+        if args.dry_run:
+            print("birdid: --upgrade-sidecars with --dry-run: no sidecars changed")
+            return
+        upgraded, skipped = upgrade_sidecars(root)
+        print(f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
+              f"{PIPELINE_VERSION}"
+              + (f" ({skipped} skipped)" if skipped else ""))
+        return
 
     # --- user confirmation (set/clear bird:confirmed) - no model run ---
     if args.confirm is not None or args.unconfirm:
@@ -6855,7 +7039,8 @@ def main():
                         tui.set(stage="sidecar", message=f"writing {sidecar.name}")
                         write_sidecar(sidecar, result, region, month, dt, status, args,
                                       scientific=scientific, avibase_url=avibase_url,
-                                      avibase_id=avibase_id, regions=regions)
+                                      avibase_id=avibase_id, regions=regions,
+                                      dt_utc=meta.get("datetime_utc"))
                         sidecars_written += 1
                         manifest[str(sidecar)] = {
                             "files": [str(f) for f in cap_files],
