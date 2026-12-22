@@ -103,6 +103,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import defaultdict
@@ -132,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.1.0"
+PIPELINE_VERSION = "1.1.1"
 
 
 def _git_commit_short() -> str | None:
@@ -288,6 +289,13 @@ MWG_RS_NS = "http://www.metadataworkinggroup.com/schemas/regions/"
 # self-describing value with its UTC offset (see capture_datetime_utc), the
 # standard tag any XMP tool can normalize to UTC.
 EXIF_NS = "http://ns.adobe.com/exif/1.0/"
+# The Photoshop XMP namespace - the standard home for the reverse-geocoded
+# City / State (region) / Country place names (what exiftool's -geolocate=
+# write mode produces too, so a sidecar written by either tool reads the same).
+PHOTOSHOP_NS = "http://ns.adobe.com/photoshop/1.0/"
+# The IPTC Core XMP namespace - the standard home for the ISO country code
+# (XMP-iptcCore:CountryCode, the same tag exiftool's geolocation writes).
+IPTC_CORE_NS = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
 
 # The controlled vocabulary value birdid writes for the confirmation status.
 # Not in the canonical HISPID/ABCD integer list, but the convention for exactly
@@ -735,16 +743,19 @@ def avibase_url_for(by_sci: dict[str, str], by_common: dict[str, str],
 # --------------------------------------------------------------------------
 
 def read_exif(path: Path) -> dict:
-    """lat/lon (signed decimals) + capture datetime via exiftool.
+    """lat/lon (signed decimals) + altitude + capture datetime via exiftool.
 
     ``datetime`` is the NAIVE local wall-clock capture time (DateTimeOriginal,
-    CreateDate as fallback). ``datetime_utc`` is the DEFINITIVE capture time as
-    a self-describing ISO-8601 string (local time + offset, or ``...Z`` when
-    derived from GPS) — see ``capture_datetime_utc``; None when no timezone
-    evidence exists (the capture time then stays naive in ``bird:datetime``)."""
+    CreateDate as fallback). ``alt`` is signed meters above sea level (None
+    when the photo has no GPS altitude). ``datetime_utc`` is the DEFINITIVE
+    capture time as a self-describing ISO-8601 string (local time + offset, or
+    ``...Z`` when derived from GPS) — see ``capture_datetime_utc``; None when
+    no timezone evidence exists (the capture time then stays naive in
+    ``bird:datetime``)."""
     cmd = ["exiftool", "-json", "-n",
            "-GPSLatitude", "-GPSLongitude",
            "-GPSLatitudeRef", "-GPSLongitudeRef",
+           "-GPSAltitude", "-GPSAltitudeRef",
            "-DateTimeOriginal", "-CreateDate",
            "-OffsetTimeOriginal", "-GPSDateTime",
            str(path)]
@@ -767,7 +778,7 @@ def read_exif(path: Path) -> dict:
                 break
             except ValueError:
                 continue
-    return {"lat": lat, "lon": lon, "datetime": dt,
+    return {"lat": lat, "lon": lon, "alt": _gps_alt(d), "datetime": dt,
             "datetime_utc": capture_datetime_utc(dt, d.get("OffsetTimeOriginal"),
                                                  d.get("GPSDateTime"))}
 
@@ -782,6 +793,26 @@ def _gps(d: dict, val_tag: str, ref_tag: str):
         return None
     ref = str(d.get(ref_tag, ""))
     if ref in ("S", "W", "South", "West"):
+        val = -abs(val)
+    return val
+
+
+def _gps_alt(d: dict) -> float | None:
+    """Signed meters above sea level from EXIF GPSAltitude (+Ref), or None.
+
+    EXIF stores altitude as a non-negative value with GPSAltitudeRef 0 = above
+    / 1 = below sea level; some cameras instead store a signed value with
+    ref 0. Both conventions collapse here to one signed number, which is what
+    the sidecar writer needs (it re-derives the ref from the sign)."""
+    try:
+        v = d.get("GPSAltitude")
+        if v is None or v in ("-", ""):
+            return None
+        val = float(v)
+    except (TypeError, ValueError):
+        return None
+    ref = str(d.get("GPSAltitudeRef", "")).strip().lower()
+    if ref in ("1", "below sea level"):
         val = -abs(val)
     return val
 
@@ -855,6 +886,7 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
     cmd = ["exiftool", "-json", "-n",
            "-GPSLatitude", "-GPSLongitude",
            "-GPSLatitudeRef", "-GPSLongitudeRef",
+           "-GPSAltitude", "-GPSAltitudeRef",
            "-DateTimeOriginal", "-CreateDate",
            "-OffsetTimeOriginal", "-GPSDateTime"] + [str(p) for p in paths]
     try:
@@ -878,7 +910,8 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
                     break
                 except ValueError:
                     continue
-        meta_map[src] = {"lat": lat, "lon": lon, "datetime": dt,
+        meta_map[src] = {"lat": lat, "lon": lon, "alt": _gps_alt(d),
+                         "datetime": dt,
                          "datetime_utc": capture_datetime_utc(
                              dt, d.get("OffsetTimeOriginal"), d.get("GPSDateTime"))}
     return meta_map
@@ -889,7 +922,8 @@ def read_exif_batch(paths: list[Path], on_progress=None) -> dict[str, dict]:
     result to one giant call, but reports per-chunk progress and avoids one
     enormous command line).
 
-    meta = {"lat": float|None, "lon": float|None, "datetime": datetime|None}.
+    meta = {"lat": float|None, "lon": float|None, "alt": float|None,
+            "datetime": datetime|None}.
     Missing/broken files yield an empty meta dict.
     on_progress(done, total) is called after every chunk if given.
     """
@@ -920,30 +954,32 @@ def compute_dir_gps(meta_map: dict[str, dict]) -> dict[Path, tuple[float, float]
 def resolve_location(path: Path, meta: dict,
                      dir_gps: dict[Path, tuple[float, float]],
                      tracker_map: dict | None = None):
-    """(lat, lon, source) - embedded GPS, else folder-mean GPS, else a GPS
-    track-file match (by capture time), else (None, None).
+    """(lat, lon, source, alt) - embedded GPS, else folder-mean GPS, else a GPS
+    track-file match (by capture time), else (None, None, 'none', None).
 
     source is one of "embedded" / "folder-mean" / "tracker" / "none".
-    `tracker_map` maps str(resolved photo folder) -> _TrackerInfo (see
-    build_tracker_registry).
+    ``alt`` is signed meters above sea level (embedded EXIF or the matched
+    track point's elevation; None when the source has none - folder-mean and
+    no-GPS never have one). ``tracker_map`` maps str(resolved photo folder) ->
+    _TrackerInfo (see build_tracker_registry).
     """
     if meta.get("lat") is not None and meta.get("lon") is not None:
-        return meta["lat"], meta["lon"], "embedded"
+        return meta["lat"], meta["lon"], "embedded", meta.get("alt")
     d = path.resolve().parent
     seen = set()
     while d not in seen and d != d.parent:
         seen.add(d)
         if d in dir_gps:
             lat, lon = dir_gps[d]
-            return lat, lon, "folder-mean"
+            return lat, lon, "folder-mean", None
         d = d.parent
     if tracker_map:
         info = tracker_map.get(str(path.resolve().parent))
         if info is not None:
             loc = info.lookup(meta.get("datetime"))
             if loc is not None:
-                return loc[0], loc[1], "tracker"
-    return None, None, "none"
+                return loc[0], loc[1], "tracker", loc[2]
+    return None, None, "none", None
 
 
 _FOLDER_YYMMDD = re.compile(r"(?:^|[^0-9])(\d{6})(?:[-_]|$)")
@@ -982,7 +1018,8 @@ def folder_date(path: Path) -> datetime | None:
 # A dedicated GPS tracker may sit in the photo folder: a Canon GP-E2 logger
 # writes .LOG (NMEA $GPRMC), a Holux logger writes .TES (16-byte binary), or
 # anything writes .gpx. When photos carry no GPS tag, the track is used as the
-# GPS source by matching each photo's capture time to the nearest track point
+# GPS source by interpolating each photo's capture time between the bracketing
+# track points, with a spatial-jump guard so a discontinuity is never crossed
 # (so the region resolves from coordinates instead of silently falling back).
 # All three formats carry a full date+time in every point (.TES packs a 32-bit
 # datetime per record), so matching is purely by absolute time. A constant
@@ -992,6 +1029,14 @@ def folder_date(path: Path) -> datetime | None:
 TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # plain preference order
 TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
 TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
+# Spatial discontinuity threshold: when the two TRACK points that bracket a
+# photo's capture time are farther apart than this, the track has a real jump
+# (the recorder was turned off, or the photographer drove somewhere else). A
+# photo between them must NOT be interpolated across the jump - it geotags from
+# the nearer contiguous segment instead, so it is never assigned a position on
+# the wrong side of the gap. Walking speed (~80 m/min) and even cycling never
+# come close; a drive between two parks always does.
+TRACKER_JUMP_KM = 1.5
 
 
 def _parse_iso_time(s):
@@ -1009,7 +1054,9 @@ def _parse_iso_time(s):
 
 
 def parse_gpx_track(path: Path) -> list | None:
-    """[(datetime, lat, lon)] from GPX <trkpt> points that carry a <time>.
+    """[(datetime, lat, lon, alt|None)] from GPX <trkpt> points that carry a
+    <time>; `alt` is the <ele> elevation in meters (None when the point has
+    none).
 
     Streams with ET.iterparse and clears each <trkpt> as it is consumed, so a
     long multi-thousand-point track never materialises as a full XML tree in
@@ -1033,13 +1080,21 @@ def parse_gpx_track(path: Path) -> list | None:
                 elem.clear()
                 continue
             t = None
+            alt = None
             for ch in elem:
                 if ch.tag.endswith("time"):
                     t = _parse_iso_time(ch.text)
-                    break
+                elif ch.tag.endswith("ele"):
+                    # GPX elevation, meters above sea level (signed; usually
+                    # positive). Becomes exif:GPSAltitude when this point is
+                    # the photo's track match.
+                    try:
+                        alt = float(ch.text)
+                    except (TypeError, ValueError):
+                        alt = None
             if t is not None:
                 try:
-                    pts.append((t, float(lat), float(lon)))
+                    pts.append((t, float(lat), float(lon), alt))
                 except ValueError:
                     pass
             elem.clear()          # free the point's subtree before the next
@@ -1066,7 +1121,8 @@ def _nmea_degmin(v: float) -> float | None:
 
 def parse_log_track(path: Path) -> list | None:
     """Canon GP-E2 .LOG: NMEA $GPRMC/$GNRMC sentences (UTC time + date +
-    position, ddmm.mmmm)."""
+    position, ddmm.mmmm). GPRMC carries no elevation, so every point's altitude
+    is None."""
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
@@ -1098,7 +1154,7 @@ def parse_log_track(path: Path) -> list | None:
             dt = datetime(2000 + yy, mo, dd, hh, mm, ss)
         except ValueError:
             continue
-        pts.append((dt, lat, lon))
+        pts.append((dt, lat, lon, None))
     pts.sort(key=lambda p: p[0])
     return pts or None
 
@@ -1111,7 +1167,7 @@ def parse_tes_track(path: Path) -> list | None:
        the file itself — no inference from the photos is needed. Every record
        is a real point: the first one just carries the segment-start flag
        (0x03) and is NOT a header to skip.
-       Returns [(datetime, lat, lon)] or None."""
+       Returns [(datetime, lat, lon, alt)] or None."""
     try:
         data = path.read_bytes()
     except OSError:
@@ -1121,7 +1177,7 @@ def parse_tes_track(path: Path) -> list | None:
         return None
     pts = []
     for i in range(0, n, 16):
-        _flags, dt, lat, lon, _alt = struct.unpack("<HIiih", data[i:i + 16])
+        _flags, dt, lat, lon, alt = struct.unpack("<HIiih", data[i:i + 16])
         sec = dt & 0x3F
         mn = (dt >> 6) & 0x3F
         hour = (dt >> 12) & 0x1F
@@ -1136,7 +1192,7 @@ def parse_tes_track(path: Path) -> list | None:
         lo = lon / 1e7
         if not (-90 <= la <= 90 and -180 <= lo <= 180):
             continue
-        pts.append((t, la, lo))
+        pts.append((t, la, lo, alt))
     if not pts:
         return None
     pts.sort(key=lambda p: p[0])
@@ -1187,6 +1243,16 @@ def _align_tracker_offset(times, photo_times, tol):
     return best
 
 
+def _haversine_km(la1, lo1, la2, lo2) -> float:
+    """Great-circle distance in km between two (lat, lon) points."""
+    from math import asin, cos, radians, sin, sqrt
+    dlat = radians(la2 - la1)
+    dlon = radians(lo2 - lo1)
+    h = (sin(dlat / 2) ** 2
+         + cos(radians(la1)) * cos(radians(la2)) * sin(dlon / 2) ** 2)
+    return 2 * 6371.0 * asin(sqrt(h))
+
+
 class _TrackerInfo:
     """A parsed GPS track, aligned to the photos' clock, ready to geotag."""
 
@@ -1196,19 +1262,55 @@ class _TrackerInfo:
         self.folder = folder              # resolved folder the tracker lives in
         self.path = path
         self.kind = kind                  # "gpx" | "log" | "tes"
-        self.points = sorted(points, key=lambda p: p[0])   # [(datetime, lat, lon)]
+        # sorted [(datetime, lat, lon, alt|None)]
+        self.points = sorted(points, key=lambda p: p[0])
         self.times = [p[0] for p in self.points]
         self.offset = 0.0
 
     def lookup(self, dt):
-        """(lat, lon) for a capture time, or None if outside the track."""
+        """(lat, lon, alt) for a capture time, or None if outside the track.
+
+        Position is INTERPOLATED between the two bracketing track points (the
+        standard geotagging approach), not snapped to the nearest point. When
+        those two points are farther apart than ``TRACKER_JUMP_KM`` the track is
+        discontinuous there (recorder off / photographer drove away): the photo
+        geotags from the NEARER contiguous segment's endpoint instead, so a
+        photo just before the jump never gets a position on the far side.
+        Altitude interpolates too (None when either bracket lacks one)."""
         if dt is None or not self.times:
             return None
-        j = _tracker_nearest(self.times, dt + timedelta(seconds=self.offset),
-                             TRACKER_TOL_SECONDS)
-        if j is None:
+        t = dt + timedelta(seconds=self.offset)
+        # The photo must be within tolerance of some track point (outside the
+        # recording, e.g. after the track ends) - same gate as before.
+        if _tracker_nearest(self.times, t, TRACKER_TOL_SECONDS) is None:
             return None
-        return self.points[j][1], self.points[j][2]
+        # Outside both ends: the track's first/last point is the only evidence.
+        if t <= self.times[0]:
+            p = self.points[0]
+            return p[1], p[2], p[3]
+        if t >= self.times[-1]:
+            p = self.points[-1]
+            return p[1], p[2], p[3]
+        i = bisect.bisect_right(self.times, t) - 1   # bracketing index i, i+1
+        a, b = self.points[i], self.points[i + 1]
+        span = (b[0] - a[0]).total_seconds()
+        if span <= 0:
+            return a[1], a[2], a[3]
+        if _haversine_km(a[1], a[2], b[1], b[2]) > TRACKER_JUMP_KM:
+            # A real spatial jump between the bracketing points: never cross it.
+            near = a if (t - a[0]).total_seconds() <= span / 2 else b
+            return near[1], near[2], near[3]
+        frac = (t - a[0]).total_seconds() / span
+        lat = a[1] + (b[1] - a[1]) * frac
+        lon = a[2] + (b[2] - a[2]) * frac
+        alt = None
+        if a[3] is not None and b[3] is not None:
+            alt = a[3] + (b[3] - a[3]) * frac
+        elif a[3] is not None:
+            alt = a[3]
+        elif b[3] is not None:
+            alt = b[3]
+        return lat, lon, alt
 
 
 def build_tracker_registry(pending, meta_map):
@@ -1224,7 +1326,9 @@ def build_tracker_registry(pending, meta_map):
     folder_dts: dict[str, list] = defaultdict(list)
     folder_files: dict[str, list] = defaultdict(list)
     for cap in pending:
-        p = cap.primary()
+        # Accepts Capture objects (the classify run) or plain photo Paths (the
+        # --upgrade-sidecars pass, which has no Capture wrapper).
+        p = cap.primary() if hasattr(cap, "primary") else Path(cap)
         folder = str(p.resolve().parent)
         folder_files[folder].append(p)
         meta = meta_map.get(str(p.resolve()), {})
@@ -3577,6 +3681,8 @@ def _xmp_tree(sidecar: Path):
     etree.register_namespace("dwc", DWC_NS)
     etree.register_namespace("mwg-rs", MWG_RS_NS)
     etree.register_namespace("exif", EXIF_NS)
+    etree.register_namespace("photoshop", PHOTOSHOP_NS)
+    etree.register_namespace("iptcCore", IPTC_CORE_NS)
     parser = etree.XMLParser(remove_blank_text=False, recover=True)
     if sidecar.exists():
         try:
@@ -3632,6 +3738,8 @@ def _nsmap():
         "dwc": DWC_NS,
         "mwg-rs": MWG_RS_NS,
         "exif": EXIF_NS,
+        "photoshop": PHOTOSHOP_NS,
+        "iptcCore": IPTC_CORE_NS,
     }
 
 
@@ -3779,7 +3887,12 @@ _XMP_DESC_ORDER = [
     ("bird", "topSpecies"), ("bird", "scientificName"),
     ("bird", "avibaseId"), ("bird", "avibaseUrl"), ("bird", "topConfidence"),
     ("bird", "confirmed"), ("bird", "status"), ("bird", "pipelineVersion"), ("bird", "region"),
-    ("bird", "month"), ("bird", "datetime"), ("exif", "DateTimeOriginal"), ("bird", "reasoning"),
+    ("bird", "month"), ("bird", "datetime"), ("exif", "DateTimeOriginal"),
+    ("exif", "GPSLatitude"), ("exif", "GPSLongitude"),
+    ("exif", "GPSAltitude"), ("exif", "GPSAltitudeRef"),
+    ("photoshop", "City"), ("photoshop", "State"), ("photoshop", "Country"),
+    ("iptcCore", "CountryCode"), ("bird", "subregion"), ("bird", "hotspot"),
+    ("bird", "hotspotLocId"), ("bird", "reasoning"),
     ("bird", "multiBird"), ("bird", "birdCount"), ("bird", "regions"),
     ("mwg-rs", "Regions"),
     ("bird", "dcOwned"), ("bird", "error"), ("dc", "description"), ("dc", "subject"),
@@ -3900,10 +4013,219 @@ def sidecar_frozen(sidecar: Path) -> bool:
         return False
 
 
+def _gps_degmin(value: float, hemi_pos: str, hemi_neg: str) -> str:
+    """Signed decimal degrees -> exiftool's XMP GPS string.
+
+    ExifTool's canonical XMP GPS representation embeds the hemisphere letter
+    in the value as ``DD,MM.mmmmmmN`` (degrees, minutes with the N/S/E/W
+    suffix) — e.g. ``52,29.26466667N`` for 52.4877. The sidecar must use this
+    exact shape (not a raw negative decimal) so every XMP reader, not just
+    exiftool, shows the correct hemisphere without a Ref tag."""
+    sign = 1 if value >= 0 else -1
+    hemi = hemi_pos if sign >= 0 else hemi_neg
+    v = abs(value)
+    deg = int(v)
+    minutes = (v - deg) * 60
+    return f"{deg},{minutes:.6f}{hemi}"
+
+
+def _gps_xmp_pair(lat, lon):
+    """Signed decimals -> (GPSLatitude, GPSLongitude) XMP strings, or
+    (None, None) when either coordinate is missing."""
+    if lat is None or lon is None:
+        return None, None
+    return (_gps_degmin(lat, "N", "S"), _gps_degmin(lon, "E", "W"))
+
+
+def _altitude_xmp(alt):
+    """Signed meters -> (GPSAltitude value, GPSAltitudeRef) XMP strings, or
+    (None, None). Below sea level becomes a positive value + ref '1', the
+    EXIF/XMP convention (the ref is what the reader trusts, so a negative
+    number written raw would be misinterpreted)."""
+    if alt is None:
+        return None, None
+    if alt < 0:
+        return f"{-alt:.3f}", "1"
+    return f"{alt:.3f}", "0"
+
+
+_GEOLOC_CACHE: dict[tuple[float, float], dict] = {}
+_GEOLOC_DUMMY: Path | None = None
+
+
+def _geoloc_dummy() -> Path:
+    """A tiny empty file exiftool can process for reverse geocoding (the
+    Geolocation API is purely a function of the coordinates passed via
+    ``-api geolocation=``; the input file's contents are irrelevant)."""
+    global _GEOLOC_DUMMY
+    if _GEOLOC_DUMMY is None or not _GEOLOC_DUMMY.exists():
+        _GEOLOC_DUMMY = Path(tempfile.mkdtemp(prefix="birdid-geoloc-")) / "dummy.bin"
+        _GEOLOC_DUMMY.write_bytes(b"")
+    return _GEOLOC_DUMMY
+
+
+def _reverse_geocode(lat, lon) -> dict:
+    """Offline reverse geocoding via exiftool's bundled Geolocation database
+    (city / region / subregion / country / country code / timezone).
+
+    Returns a dict keyed like ``{City, Region, Subregion, Country,
+    CountryCode, TimeZone}`` (empty when exiftool or the DB is unavailable).
+    Cached per ~100 m coordinate cell — a place name never changes within it,
+    so an outing full of nearby photos costs one exiftool call."""
+    if lat is None or lon is None:
+        return {}
+    key = (round(lat, 3), round(lon, 3))
+    cached = _GEOLOC_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        out = subprocess.run(
+            ["exiftool", "-api", f"geolocation={lat},{lon}",
+             "-geolocationCity", "-geolocationRegion", "-geolocationSubregion",
+             "-geolocationCountry", "-geolocationCountryCode",
+             "-geolocationTimeZone", str(_geoloc_dummy())],
+            capture_output=True, text=True, timeout=30).stdout
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return {}
+    result: dict = {}
+    for line in out.splitlines():
+        if ": " not in line:
+            continue
+        tag, _, val = line.partition(": ")
+        tag = tag.strip()
+        # 'Geolocation Country Code' -> 'CountryCode' (drop the prefix,
+        # camelCase the remaining words so multi-word tags stay whole).
+        words = tag.split()
+        if words and words[0] == "Geolocation":
+            words = words[1:]
+        tag = "".join(w.capitalize() for w in words) if words else tag
+        val = val.strip()
+        if val and val != "-":
+            result[tag] = val
+    _GEOLOC_CACHE[key] = result
+    return result
+
+
+_HOTSPOT_KM = 25.0    # mirrors the viewer's HOTSPOT_KM (ui/birdid.js)
+_HOTSPOT_CACHE: dict[Path, list[dict]] = {}
+
+
+def _load_hotspots(data_dir) -> list[dict]:
+    """Merge every ``<data_dir>/hotspots/*.json`` (written by
+    ``birdid --download-hotspots``) into one de-duplicated record list — the
+    pipeline-side mirror of the viewer's offline hotspot store."""
+    if data_dir is None:
+        return []
+    d = Path(data_dir) / "hotspots"
+    if not d.is_dir():
+        return []
+    cached = _HOTSPOT_CACHE.get(d)
+    if cached is not None:
+        return cached
+    merged: dict[str, dict] = {}
+    for p in sorted(d.glob("*.json")):
+        try:
+            rows = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for r in rows or []:
+            lid = r.get("locId")
+            if lid and r.get("lat") is not None and r.get("lng") is not None:
+                merged.setdefault(lid, r)
+    out = list(merged.values())
+    _HOTSPOT_CACHE[d] = out
+    return out
+
+
+def _nearest_hotspot(lat, lon, data_dir):
+    """Nearest eBird hotspot within ``_HOTSPOT_KM`` -> (locName, locId), or
+    None. The record shape is the compact one ``download_hotspots`` writes
+    (locId/locName/countryCode/subnational1Code/lat/lng)."""
+    if lat is None or lon is None:
+        return None
+    best = None
+    best_d = None
+    for r in _load_hotspots(data_dir):
+        try:
+            d = _haversine_km(lat, lon, float(r["lat"]), float(r["lng"]))
+        except (TypeError, ValueError):
+            continue
+        if d <= _HOTSPOT_KM and (best_d is None or d < best_d):
+            best, best_d = r, d
+    if best is None:
+        return None
+    return best.get("locName", ""), best.get("locId", "")
+
+
+# The resolved-GPS sources whose coordinates are REAL per-photo positions.
+# folder-mean is an approximation of the surrounding photos, never written.
+_GPS_SOURCES = ("embedded", "tracker")
+
+# Every tag the GPS writer manages (drops stale, then re-writes when a real
+# position is resolved). Shared by write_sidecar and upgrade_sidecars.
+_GPS_MANAGED_TAGS = frozenset({
+    f"{{{EXIF_NS}}}GPSLatitude", f"{{{EXIF_NS}}}GPSLongitude",
+    f"{{{EXIF_NS}}}GPSAltitude", f"{{{EXIF_NS}}}GPSAltitudeRef",
+    f"{{{PHOTOSHOP_NS}}}City", f"{{{PHOTOSHOP_NS}}}State",
+    f"{{{PHOTOSHOP_NS}}}Country", f"{{{IPTC_CORE_NS}}}CountryCode",
+    f"{{{BIRD_NS}}}subregion", f"{{{BIRD_NS}}}hotspot",
+    f"{{{BIRD_NS}}}hotspotLocId",
+})
+
+
+def _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir):
+    """Manage the sidecar's GPS / reverse-geocoded / hotspot tags.
+
+    Works on ``descs`` (every rdf:Description block — exiftool writes scatter
+    tags across blocks, so like ``exif:DateTimeOriginal`` the stale values are
+    dropped from all of them) and writes into the canonical ``desc``.
+
+    The stale drop runs ALWAYS (a re-run that no longer resolves a real
+    position must not leave a stale coordinate or place name claiming the
+    photo's location). The tags are then written only when ``gps_src`` is
+    ``embedded`` or ``tracker`` — a folder-mean average or nothing is never
+    written as the photo's true position. Altitude (signed meters) lands as
+    exif:GPSAltitude + exif:GPSAltitudeRef when present; the reverse-geocoded
+    place names as the standard XMP-photoshop City/State/Country +
+    XMP-iptcCore:CountryCode (+ bird:subregion, which has no standard home);
+    and the nearest eBird hotspot as bird:hotspot + bird:hotspotLocId when the
+    offline hotspot store has one within range."""
+    for d in descs:
+        for el in list(d):
+            if el.tag in _GPS_MANAGED_TAGS:
+                d.remove(el)
+    if lat is None or lon is None or gps_src not in _GPS_SOURCES:
+        return
+    lat_s, lon_s = _gps_xmp_pair(lat, lon)
+    _set_text(desc, "GPSLatitude", EXIF_NS, lat_s)
+    _set_text(desc, "GPSLongitude", EXIF_NS, lon_s)
+    alt_v, alt_ref_v = _altitude_xmp(alt)
+    if alt_v is not None:
+        _set_text(desc, "GPSAltitude", EXIF_NS, alt_v)
+        _set_text(desc, "GPSAltitudeRef", EXIF_NS, alt_ref_v)
+    geo = _reverse_geocode(lat, lon)
+    if geo.get("City"):
+        _set_text(desc, "City", PHOTOSHOP_NS, geo["City"])
+    if geo.get("Region"):
+        _set_text(desc, "State", PHOTOSHOP_NS, geo["Region"])
+    if geo.get("Country"):
+        _set_text(desc, "Country", PHOTOSHOP_NS, geo["Country"])
+    if geo.get("CountryCode"):
+        _set_text(desc, "CountryCode", IPTC_CORE_NS, geo["CountryCode"])
+    if geo.get("Subregion"):
+        _set_text(desc, "subregion", BIRD_NS, geo["Subregion"])
+    hs = _nearest_hotspot(lat, lon, data_dir)
+    if hs:
+        _set_text(desc, "hotspot", BIRD_NS, hs[0])
+        _set_text(desc, "hotspotLocId", BIRD_NS, hs[1])
+
+
 def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
                   dt: datetime, status: str, cfg, error: str = None, scientific: str = "",
                   avibase_url: str = "", avibase_id: str = "", regions: list | None = None,
-                  dt_utc: str | None = None):
+                  dt_utc: str | None = None, lat: float | None = None,
+                  lon: float | None = None, gps_src: str | None = None,
+                  alt: float | None = None):
     """Create/merge an XMP sidecar at `sidecar`. Originals are never touched.
 
     ``regions`` (optional) is the per-bird list of a MULTI-BIRD capture: each
@@ -3917,7 +4239,19 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     or ``...Z``). When set it is written as the standard ``exif:DateTimeOriginal``
     alongside the naive local ``bird:datetime``; when None (a photo whose EXIF
     carries no timezone evidence) no ``exif:DateTimeOriginal`` is written — the
-    local time alone stays authoritative."""
+    local time alone stays authoritative.
+
+    ``lat``/``lon``/``gps_src``/``alt`` (optional) are the capture's resolved
+    location: the coordinates, their source ("embedded" | "tracker" |
+    "folder-mean" | "none") and signed altitude in meters. When the source is a
+    REAL per-photo position (embedded or tracker) the sidecar gains the
+    standard exif:GPSLatitude/GPSLongitude (+ GPSAltitude/GPSAltitudeRef), the
+    reverse-geocoded place names (XMP-photoshop City/State/Country +
+    XMP-iptcCore:CountryCode + bird:subregion, from exiftool's offline
+    Geolocation DB) and the nearest eBird hotspot (bird:hotspot /
+    bird:hotspotLocId) when the offline store has one. A folder-mean
+    approximation or no GPS never writes them, and a re-run that resolves to
+    one drops any stale values."""
     from lxml import etree
     preexisted = sidecar.exists()
     root = _xmp_tree(sidecar)
@@ -4051,6 +4385,12 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
         if dt_utc:
             _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
 
+        # The capture's resolved GPS position + its reverse-geocoded place names
+        # and nearest eBird hotspot (managed the same way as DateTimeOriginal:
+        # real per-photo positions only, stale values dropped on a re-run).
+        _write_gps_fields(descs, desc, lat, lon, gps_src, alt,
+                          getattr(cfg, "data_dir", None))
+
         # A MULTI-BIRD capture (a --multi run produced `regions`, OR the
         # capture is flagged multi and this is a single-bird re-run) stores NO
         # whole-image single-bird prediction: with several birds in the frame
@@ -4177,28 +4517,38 @@ def _version_tuple(v: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def upgrade_sidecars(root: Path) -> tuple[int, int]:
+def upgrade_sidecars(root: Path, data_dir: Path | None = None) -> tuple[int, int]:
     """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
 
     A sidecar needs upgrading when it carries bird data AND was written by an
     older pipeline (``bird:pipelineVersion`` < the current one) OR is missing
     the definitive capture-time field (``exif:DateTimeOriginal``). For each
-    such sidecar the sibling photo's EXIF is re-read and ``exif:DateTimeOriginal``
-    is (re)written, then ``bird:pipelineVersion`` is bumped to the current value.
+    such sidecar the sibling photo's EXIF is re-read; the definitive capture
+    time, the resolved GPS position (embedded / folder-mean / tracker) with its
+    altitude and reverse-geocoded place names / nearest eBird hotspot are
+    (re)written, then ``bird:pipelineVersion`` is bumped to the current value.
+    GPS resolution uses the same chain as a fresh run (one batched EXIF read +
+    auto-detected track files), so an R5 + dedicated-tracker shoot whose
+    sidecars predate v1.1.1 gains its coordinates in the backfill.
 
     FROZEN-SAFE: a user-confirmed sidecar is never rewritten by a normal run
     (``write_sidecar`` early-returns), but this EXPLICIT upgrade pass writes only
-    the capture-time field + pipelineVersion on it — never a verdict or an
-    identification. Capture time is a fixed fact the confirmation did not set,
-    and the version bump is what stops the pass re-processing the same files
-    forever. A sidecar that cannot be read or has no sibling photo is skipped,
-    never fatal.
+    the capture-time + GPS/location fields + pipelineVersion on it — never a
+    verdict or an identification. Capture time and coordinates are fixed facts
+    the confirmation did not set, and the version bump is what stops the pass
+    re-processing the same files forever. A sidecar that cannot be read or has
+    no sibling photo is skipped, never fatal.
 
     Returns ``(upgraded, skipped)``.
     """
     current = _version_tuple(PIPELINE_VERSION)
     upgraded = 0
     skipped = 0
+    # First pass: find the sidecars that need upgrading and the sibling photo
+    # for each (one batched EXIF read below, mirroring the main run, so the
+    # folder-mean + tracker GPS resolution is identical to a fresh run's).
+    sidecars: list[Path] = []
+    photo_map: dict[Path, Path | None] = {}
     for sidecar in sorted(root.rglob("*.xmp")):
         try:
             tree = _xmp_tree(sidecar)
@@ -4216,7 +4566,34 @@ def upgrade_sidecars(root: Path) -> tuple[int, int]:
                 skipped += 1
                 continue
             photo = _photo_for_sidecar(sidecar)
-            meta = read_exif(photo) if photo else {}
+            sidecars.append(sidecar)
+            photo_map[sidecar] = photo
+        except Exception:  # noqa: BLE001 - one bad sidecar must not abort the pass
+            skipped += 1
+    if not sidecars:
+        return upgraded, skipped
+    pending_photos = [p for p in photo_map.values() if p is not None]
+    meta_map = read_exif_batch(pending_photos) if pending_photos else {}
+    dir_gps = compute_dir_gps(meta_map)
+    tracker_map, _tracker_notes = (
+        build_tracker_registry(pending_photos, meta_map) if pending_photos else ({}, []))
+
+    # Second pass: resolve + write each upgraded sidecar.
+    for sidecar in sidecars:
+        try:
+            tree = _xmp_tree(sidecar)
+            descs = _find(tree, "//rdf:Description")
+            if not descs:
+                skipped += 1
+                continue
+            desc = descs[0]
+            ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
+            ver = (ver_el.text or "").strip() if ver_el is not None else ""
+            photo = photo_map[sidecar]
+            meta = meta_map.get(str(photo.resolve()), {}) if photo else {}
+            lat, lon, gps_src, alt = resolve_location(photo, meta, dir_gps,
+                                                      tracker_map) if photo \
+                else (None, None, "none", None)
             dt_utc = meta.get("datetime_utc")
             old_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal")
             changed = False
@@ -4228,6 +4605,15 @@ def upgrade_sidecars(root: Path) -> tuple[int, int]:
                 # The photo no longer resolves a definitive time: drop the stale
                 # value instead of keeping a field that no longer matches EXIF.
                 desc.remove(old_dt)
+                changed = True
+            # GPS + reverse geocoding + hotspot backfill (frozen-safe fixed
+            # facts, exactly the fields a fresh 1.1.1 run would write).
+            before = {el.tag: (el.text or "") for el in desc
+                      if el.tag in _GPS_MANAGED_TAGS}
+            _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir)
+            after = {el.tag: (el.text or "") for el in desc
+                     if el.tag in _GPS_MANAGED_TAGS}
+            if before != after:
                 changed = True
             if ver != PIPELINE_VERSION:
                 _set_text(desc, "pipelineVersion", BIRD_NS, PIPELINE_VERSION)
@@ -6330,7 +6716,7 @@ def main():
         if args.dry_run:
             print("birdid: --upgrade-sidecars with --dry-run: no sidecars changed")
             return
-        upgraded, skipped = upgrade_sidecars(root)
+        upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir))
         print(f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
               f"{PIPELINE_VERSION}"
               + (f" ({skipped} skipped)" if skipped else ""))
@@ -6773,8 +7159,8 @@ def main():
                     # location: embedded GPS -> folder-mean GPS -> --region
                     tui.set(stage="region", message="resolving region/month")
                     meta = meta_map.get(str(primary.resolve()), {})
-                    lat, lon, gps_src = resolve_location(primary, meta, dir_gps,
-                                                         tracker_map)
+                    lat, lon, gps_src, alt = resolve_location(primary, meta, dir_gps,
+                                                              tracker_map)
                     if region_override is not None and gps_src == "none":
                         # user supplied a region for the GPS-less photos this run
                         region = region_override
@@ -7040,7 +7426,8 @@ def main():
                         write_sidecar(sidecar, result, region, month, dt, status, args,
                                       scientific=scientific, avibase_url=avibase_url,
                                       avibase_id=avibase_id, regions=regions,
-                                      dt_utc=meta.get("datetime_utc"))
+                                      dt_utc=meta.get("datetime_utc"),
+                                      lat=lat, lon=lon, gps_src=gps_src, alt=alt)
                         sidecars_written += 1
                         manifest[str(sidecar)] = {
                             "files": [str(f) for f in cap_files],

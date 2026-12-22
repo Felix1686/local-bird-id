@@ -549,21 +549,21 @@ def run():
     info = reg.get(str(f0.resolve()))
     check("TES used when its file date matches the photos",
           info is not None and info.kind == "tes", f"{notes}")
-    lat, lon, src = birdid.resolve_location(
+    lat, lon, src, alt = birdid.resolve_location(
         caps[0].primary(), meta[str(caps[0].primary().resolve())], {}, reg)
     check("resolve_location returns tracker source + coords",
           src == "tracker" and abs(lat - 1.3) < 1e-4 and abs(lon - 103.81) < 1e-4,
           f"{src} {lat} {lon}")
-    _, _, src2 = birdid.resolve_location(
+    _, _, src2, _ = birdid.resolve_location(
         caps[2].primary(), meta[str(caps[2].primary().resolve())], {}, reg)
     check("photo outside the track window stays GPS-less",
           src2 == "none", src2)
     # embedded GPS and folder-mean keep their existing priority over the tracker
     m = {"lat": 1.25, "lon": 103.9, "datetime": base_day + timedelta(hours=10)}
-    lat, lon, src = birdid.resolve_location(caps[0].primary(), m, {}, reg)
+    lat, lon, src, alt = birdid.resolve_location(caps[0].primary(), m, {}, reg)
     check("embedded GPS still wins over the tracker",
           src == "embedded" and lat == 1.25 and lon == 103.9)
-    lat, lon, src = birdid.resolve_location(
+    lat, lon, src, alt = birdid.resolve_location(
         caps[0].primary(), meta[str(caps[0].primary().resolve())],
         {f0.resolve(): (1.5, 103.5)}, reg)
     check("folder-mean GPS still wins over the tracker",
@@ -616,7 +616,7 @@ def run():
     check("LOG tracker found and auto-aligned to the camera clock",
           info2 is not None and info2.kind == "log"
           and -7800 < info2.offset < -6000, f"{notes2} offset={getattr(info2, 'offset', None)}")
-    lat, lon, src = birdid.resolve_location(
+    lat, lon, src, alt = birdid.resolve_location(
         caps2[0].primary(), meta2[str(caps2[0].primary().resolve())], {}, reg2)
     check("LOG geotags a local-time photo via the UTC offset",
           src == "tracker" and abs(lat - 47.6139) < 1e-3
