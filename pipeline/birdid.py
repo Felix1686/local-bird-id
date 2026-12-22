@@ -133,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.1.1"
+PIPELINE_VERSION = "1.2.0"
 
 
 def _git_commit_short() -> str | None:
@@ -951,21 +951,93 @@ def compute_dir_gps(meta_map: dict[str, dict]) -> dict[Path, tuple[float, float]
     return {d: (s[0] / s[2], s[1] / s[2]) for d, s in sums.items() if s[2] > 0}
 
 
+def compute_nearby_gps(meta_map: dict[str, dict]) -> dict[Path, list[tuple]]:
+    """Per-folder, time-ordered GPS from photos that have REAL embedded GPS.
+
+    {folder: [(datetime, lat, lon), ...]} sorted by time, built only from files
+    whose lat/lon came out of EXIF (never folder-mean / tracker / other nearby).
+    A target photo with no GPS and no track match can then borrow the position
+    of a sibling taken within the nearby window (see resolve_location)."""
+    per: dict[Path, list] = defaultdict(list)
+    for p_str, m in meta_map.items():
+        if m.get("lat") is not None and m.get("lon") is not None \
+                and m.get("datetime") is not None:
+            per[Path(p_str).resolve().parent].append(
+                (m["datetime"], m["lat"], m["lon"]))
+    for lst in per.values():
+        lst.sort(key=lambda e: e[0])
+    return dict(per)
+
+
+def _nearby_lookup(nearby_map: dict | None, folder: Path, t: datetime,
+                   window: timedelta):
+    """Position borrowed from the nearest-in-time embedded-GPS sibling(s) of
+    ``folder``, or None when no sibling is within ``window`` of ``t``.
+
+    Interpolates between the two bracketing siblings when both are within the
+    window (a photo taken between two geotagged ones is between them in space
+    too), else uses the single one in range. Returns (lat, lon) or None."""
+    lst = (nearby_map or {}).get(folder)
+    if not lst or window is None:
+        return None
+    lo = hi = None
+    for dt, lat, lon in lst:
+        if dt <= t:
+            lo = (dt, lat, lon)
+        if hi is None and dt >= t:
+            hi = (dt, lat, lon)
+    cand = []
+    if lo is not None and t - lo[0] <= window:
+        cand.append(lo)
+    if hi is not None and hi[0] - t <= window:
+        cand.append(hi)
+    if not cand:
+        return None
+    if len(cand) == 1:
+        return cand[0][1], cand[0][2]
+    t0, lat0, lon0 = lo
+    t1, lat1, lon1 = hi
+    span = (t1 - t0).total_seconds()
+    if span <= 0:
+        return lat0, lon0
+    f = (t - t0).total_seconds() / span
+    return lat0 + (lat1 - lat0) * f, lon0 + (lon1 - lon0) * f
+
+
 def resolve_location(path: Path, meta: dict,
                      dir_gps: dict[Path, tuple[float, float]],
-                     tracker_map: dict | None = None):
-    """(lat, lon, source, alt) - embedded GPS, else folder-mean GPS, else a GPS
-    track-file match (by capture time), else (None, None, 'none', None).
+                     tracker_map: dict | None = None,
+                     nearby_map: dict | None = None,
+                     nearby_window: timedelta | None = None):
+    """(lat, lon, source, alt) - embedded GPS, else a GPS track-file match (by
+    capture time), else time-adjacent GPS from a sibling photo within
+    ``nearby_window``, else folder-mean GPS, else (None, None, 'none', None).
 
-    source is one of "embedded" / "folder-mean" / "tracker" / "none".
-    ``alt`` is signed meters above sea level (embedded EXIF or the matched
-    track point's elevation; None when the source has none - folder-mean and
-    no-GPS never have one). ``tracker_map`` maps str(resolved photo folder) ->
-    _TrackerInfo (see build_tracker_registry).
+    source is one of "embedded" / "tracker" / "nearby" / "folder-mean" / "none".
+    The first three are the REAL per-photo positions (embedded and tracker are
+    the photo's own; nearby is borrowed from a sibling within ``nearby_window``)
+    and the only ones written to the sidecar. ``alt`` is signed meters above sea
+    level (embedded EXIF or the matched track point's elevation; None when the
+    source has none - nearby, folder-mean and no-GPS never have one).
+    ``tracker_map`` maps str(resolved photo folder) -> _TrackerInfo (see
+    build_tracker_registry); ``nearby_map`` maps folder -> sorted
+    [(datetime, lat, lon)] (see compute_nearby_gps). ``nearby_window`` is a
+    timedelta; None disables the nearby fallback.
     """
     if meta.get("lat") is not None and meta.get("lon") is not None:
         return meta["lat"], meta["lon"], "embedded", meta.get("alt")
-    d = path.resolve().parent
+    folder = path.resolve().parent
+    if tracker_map:
+        info = tracker_map.get(str(folder))
+        if info is not None:
+            loc = info.lookup(meta.get("datetime"))
+            if loc is not None:
+                return loc[0], loc[1], "tracker", loc[2]
+    if nearby_window is not None and meta.get("datetime") is not None:
+        loc = _nearby_lookup(nearby_map, folder, meta["datetime"], nearby_window)
+        if loc is not None:
+            return loc[0], loc[1], "nearby", None
+    d = folder
     seen = set()
     while d not in seen and d != d.parent:
         seen.add(d)
@@ -973,12 +1045,6 @@ def resolve_location(path: Path, meta: dict,
             lat, lon = dir_gps[d]
             return lat, lon, "folder-mean", None
         d = d.parent
-    if tracker_map:
-        info = tracker_map.get(str(path.resolve().parent))
-        if info is not None:
-            loc = info.lookup(meta.get("datetime"))
-            if loc is not None:
-                return loc[0], loc[1], "tracker", loc[2]
     return None, None, "none", None
 
 
@@ -1037,6 +1103,12 @@ TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
 # the wrong side of the gap. Walking speed (~80 m/min) and even cycling never
 # come close; a drive between two parks always does.
 TRACKER_JUMP_KM = 1.5
+# Time-adjacent ("nearby") GPS fallback: a photo with no GPS tag and no track
+# match borrows the position of a sibling photo in the same folder that HAS
+# embedded GPS and was taken within +/-NEARBY_WINDOW_MINUTES of it (position
+# interpolated between the two bracketing siblings when both are in range).
+# 0 disables the fallback entirely.
+NEARBY_WINDOW_MINUTES = 10
 
 
 def _parse_iso_time(s):
@@ -4157,9 +4229,11 @@ def _nearest_hotspot(lat, lon, data_dir):
     return best.get("locName", ""), best.get("locId", "")
 
 
-# The resolved-GPS sources whose coordinates are REAL per-photo positions.
-# folder-mean is an approximation of the surrounding photos, never written.
-_GPS_SOURCES = ("embedded", "tracker")
+# The resolved-GPS sources whose coordinates are REAL per-photo positions:
+# embedded and tracker are the photo's own; nearby is borrowed from a sibling
+# within the nearby window (real data, just not this exact photo's). All three
+# are written. folder-mean is an approximation of the surrounding photos, never.
+_GPS_SOURCES = ("embedded", "tracker", "nearby")
 
 # Every tag the GPS writer manages (drops stale, then re-writes when a real
 # position is resolved). Shared by write_sidecar and upgrade_sidecars.
@@ -4183,8 +4257,8 @@ def _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir):
     The stale drop runs ALWAYS (a re-run that no longer resolves a real
     position must not leave a stale coordinate or place name claiming the
     photo's location). The tags are then written only when ``gps_src`` is
-    ``embedded`` or ``tracker`` — a folder-mean average or nothing is never
-    written as the photo's true position. Altitude (signed meters) lands as
+    ``embedded``, ``tracker`` or ``nearby`` — a folder-mean average or nothing
+    is never written as the photo's true position. Altitude (signed meters) lands as
     exif:GPSAltitude + exif:GPSAltitudeRef when present; the reverse-geocoded
     place names as the standard XMP-photoshop City/State/Country +
     XMP-iptcCore:CountryCode (+ bird:subregion, which has no standard home);
@@ -4242,9 +4316,9 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     local time alone stays authoritative.
 
     ``lat``/``lon``/``gps_src``/``alt`` (optional) are the capture's resolved
-    location: the coordinates, their source ("embedded" | "tracker" |
-    "folder-mean" | "none") and signed altitude in meters. When the source is a
-    REAL per-photo position (embedded or tracker) the sidecar gains the
+    location: the coordinates, their source ("embedded" | "tracker" | "nearby"
+    | "folder-mean" | "none") and signed altitude in meters. When the source is a
+    REAL per-photo position (embedded, tracker or nearby) the sidecar gains the
     standard exif:GPSLatitude/GPSLongitude (+ GPSAltitude/GPSAltitudeRef), the
     reverse-geocoded place names (XMP-photoshop City/State/Country +
     XMP-iptcCore:CountryCode + bird:subregion, from exiftool's offline
@@ -4574,19 +4648,21 @@ class _UpgradeReport:
 
 
 def upgrade_sidecars(root: Path, data_dir: Path | None = None,
-                     report=None) -> tuple[int, int]:
+                     report=None, nearby_window: timedelta | None = None
+                     ) -> tuple[int, int]:
     """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
 
     A sidecar needs upgrading when it carries bird data AND was written by an
-    older pipeline (``bird:pipelineVersion`` < the current one) OR is missing
-    the definitive capture-time field (``exif:DateTimeOriginal``). For each
-    such sidecar the sibling photo's EXIF is re-read; the definitive capture
-    time, the resolved GPS position (embedded / folder-mean / tracker) with its
-    altitude and reverse-geocoded place names / nearest eBird hotspot are
-    (re)written, then ``bird:pipelineVersion`` is bumped to the current value.
-    GPS resolution uses the same chain as a fresh run (one batched EXIF read +
-    auto-detected track files), so an R5 + dedicated-tracker shoot whose
-    sidecars predate v1.1.1 gains its coordinates in the backfill.
+    older pipeline (``bird:pipelineVersion`` < the current one) OR a definitive
+    capture time (``exif:DateTimeOriginal``) can actually be written OR a real
+    GPS position (embedded / tracker / nearby) would actually change it. For
+    each such sidecar the sibling photo's EXIF is read; the definitive capture
+    time, the resolved GPS position with its altitude and reverse-geocoded
+    place names / nearest eBird hotspot are (re)written, then
+    ``bird:pipelineVersion`` is bumped to the current value. GPS resolution
+    uses the same chain as a fresh run (one batched EXIF read + auto-detected
+    track files + the time-adjacent nearby fallback), so older sidecars gain
+    their coordinates in the backfill.
 
     FROZEN-SAFE: a user-confirmed sidecar is never rewritten by a normal run
     (``write_sidecar`` early-returns), but this EXPLICIT upgrade pass writes only
@@ -4600,9 +4676,12 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
     message)``, ``plain_line(text)`` and ``skip(path, reason, text)`` methods
     that surfaces live progress and per-file skip details; when omitted the
     pass runs silently but still returns the ``(upgraded, skipped)`` counts.
-    Skips are tallied per reason — "already-current" (the normal case),
-    "not-bird" (foreign XMP), "unreadable" (parse failure), "write-error" and
-    "nothing-to-write" — and the non-trivial ones are reported per file.
+    ``nearby_window`` (optional timedelta) enables the time-adjacent GPS
+    fallback for GPS-less photos, exactly like a fresh run. Skips are tallied
+    per reason — "already-current" (nothing actionable to write: version
+    current and no real position/time change), "not-bird" (foreign XMP),
+    "unreadable" (parse failure), "write-error" and "nothing-to-write" — and
+    the non-trivial ones are reported per file.
 
     Returns ``(upgraded, skipped)``.
     """
@@ -4618,9 +4697,11 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             text = f"{label}{f' ({detail})' if detail else ''}"
             report.skip(_rel_display(root, sidecar), reason, text)
 
-    # First pass: find the sidecars that need upgrading and the sibling photo
-    # for each (one batched EXIF read below, mirroring the main run, so the
-    # folder-mean + tracker GPS resolution is identical to a fresh run's).
+    # First pass: parse every sidecar, classify it, and collect the bird ones
+    # with their sibling photo. EXIF for ALL of them is read in one batch below
+    # (not just the eligible ones) — the folder-mean / tracker / nearby GPS
+    # resolution then mirrors a fresh run's, where nearby needs the GPS of
+    # already-current neighbours too.
     sidecars: list[Path] = []
     photo_map: dict[Path, Path | None] = {}
     scanned = sorted(root.rglob("*.xmp"))
@@ -4637,35 +4718,29 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
                 _skip(sidecar, "unreadable", "no rdf:Description block")
                 continue
             desc = descs[0]
-            ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
-            ver = (ver_el.text or "").strip() if ver_el is not None else ""
             has_bird = any(el.tag.startswith(f"{{{BIRD_NS}}}")
                            for el in desc)
-            has_exif_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal") is not None
             if not has_bird:
                 _skip(sidecar, "not-bird", "no bird:* tags")
                 continue
-            if not (_version_tuple(ver) < current or not has_exif_dt):
-                _skip(sidecar, "already-current")
-                continue
-            photo = _photo_for_sidecar(sidecar)
             sidecars.append(sidecar)
-            photo_map[sidecar] = photo
+            photo_map[sidecar] = _photo_for_sidecar(sidecar)
         except Exception as e:  # noqa: BLE001 - one bad sidecar must not abort the pass
             _skip(sidecar, "unreadable", f"parse error: {e}")
-    if not sidecars:
-        return upgraded, skipped
-    pending_photos = [p for p in photo_map.values() if p is not None]
+    photos = [p for p in photo_map.values() if p is not None]
     on_progress = None
-    if report is not None and pending_photos:
+    if report is not None and photos:
         on_progress = lambda done, total: report.progress("exif", done, total)
-    meta_map = read_exif_batch(pending_photos, on_progress=on_progress) \
-        if pending_photos else {}
+    meta_map = read_exif_batch(photos, on_progress=on_progress) if photos else {}
     dir_gps = compute_dir_gps(meta_map)
     tracker_map, _tracker_notes = (
-        build_tracker_registry(pending_photos, meta_map) if pending_photos else ({}, []))
+        build_tracker_registry(photos, meta_map) if photos else ({}, []))
+    nearby_map = compute_nearby_gps(meta_map) if nearby_window else {}
 
-    # Second pass: resolve + write each upgraded sidecar.
+    # Second pass: eligibility is EXIF-informed — only a sidecar that would
+    # actually change is rewritten. A photo whose time has no timezone evidence
+    # and whose GPS is already recorded is genuinely done (counted as
+    # already-current), never a misleading "nothing to write".
     for i, sidecar in enumerate(sidecars, 1):
         if report is not None:
             report.progress("upgrade", i, len(sidecars), _rel_display(root, sidecar))
@@ -4683,23 +4758,42 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             ver = (ver_el.text or "").strip() if ver_el is not None else ""
             photo = photo_map[sidecar]
             meta = meta_map.get(str(photo.resolve()), {}) if photo else {}
-            lat, lon, gps_src, alt = resolve_location(photo, meta, dir_gps,
-                                                      tracker_map) if photo \
-                else (None, None, "none", None)
+            lat, lon, gps_src, alt = resolve_location(
+                photo, meta, dir_gps, tracker_map, nearby_map,
+                nearby_window) if photo else (None, None, "none", None)
             dt_utc = meta.get("datetime_utc")
             old_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal")
+            old_dt_text = (old_dt.text or "") if old_dt is not None else ""
+            # Would the definitive time change? (write when resolvable, drop a
+            # stale value when the photo no longer provides timezone evidence —
+            # only when a sibling photo was actually read: without it we have no
+            # proof the time is stale, so an unbacked sidecar is left untouched.)
+            time_changes = bool(dt_utc and old_dt_text != dt_utc) \
+                or (photo is not None and old_dt is not None and not dt_utc)
+            # Would a real GPS position change the sidecar? (compare the exact
+            # value we would write against what is already there.)
+            lat_s, lon_s = _gps_xmp_pair(lat, lon)
+            cur_lat = desc.find(f"{{{EXIF_NS}}}GPSLatitude")
+            gps_changes = (gps_src in _GPS_SOURCES and lat_s is not None
+                           and (cur_lat is None or (cur_lat.text or "") != lat_s))
+            if not (_version_tuple(ver) < current or time_changes or gps_changes):
+                _skip(sidecar, "already-current")
+                continue
+            # Write: time, GPS/geolocation/hotspot, version.
             changed = False
             if dt_utc:
-                if old_dt is None or (old_dt.text or "") != dt_utc:
+                if old_dt_text != dt_utc:
                     _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
                     changed = True
-            elif old_dt is not None:
+            elif old_dt is not None and photo is not None:
                 # The photo no longer resolves a definitive time: drop the stale
-                # value instead of keeping a field that no longer matches EXIF.
+                # value instead of keeping a field that no longer matches EXIF
+                # (only when a sibling photo was read — an unbacked sidecar's
+                # time is left alone, there is no proof it is stale).
                 desc.remove(old_dt)
                 changed = True
             # GPS + reverse geocoding + hotspot backfill (frozen-safe fixed
-            # facts, exactly the fields a fresh 1.1.1 run would write).
+            # facts, exactly the fields a fresh run would write).
             before = {el.tag: (el.text or "") for el in desc
                       if el.tag in _GPS_MANAGED_TAGS}
             _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir)
@@ -6360,6 +6454,12 @@ def main():
                     help="do not auto-use a GPS track file (.gpx/.LOG/.TES) "
                          "found in the photo folders as the GPS source for "
                          "photos without a GPS tag")
+    ap.add_argument("--gps-window-minutes", type=int, default=NEARBY_WINDOW_MINUTES,
+                    help="+/-N minutes a photo with no GPS (and no track match) "
+                         "may borrow the position of a sibling photo that HAS "
+                         "embedded GPS and was taken within that window; 0 "
+                         "disables this time-adjacent fallback "
+                         f"(default {NEARBY_WINDOW_MINUTES})")
     ap.add_argument("--no-checklist", action="store_true",
                     help="ignore optional eBird *_observations.csv exports "
                          "(both in photo folders and the centralized checklists dir)")
@@ -6812,7 +6912,11 @@ def main():
         report = _UpgradeReport()
         report.plain_line(f"birdid: upgrading bird sidecars under {root} to "
                           f"pipeline {PIPELINE_VERSION}")
-        upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir), report=report)
+        nearby_window = timedelta(minutes=args.gps_window_minutes) \
+            if args.gps_window_minutes > 0 else None
+        upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir),
+                                             report=report,
+                                             nearby_window=nearby_window)
         line = (f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
                 f"{PIPELINE_VERSION}")
         if skipped:
@@ -7102,6 +7206,9 @@ def main():
                 on_progress=lambda done, total: tui.progress(
                     "exif", done, total, f"reading EXIF for {len(captures)} captures"))
             dir_gps = compute_dir_gps(meta_map)
+            nearby_window = timedelta(minutes=args.gps_window_minutes) \
+                if args.gps_window_minutes > 0 else None
+            nearby_map = compute_nearby_gps(meta_map) if nearby_window else {}
 
             # --- Phase 1.55: GPS track-file fallback (auto-detect) ---
             # A .gpx/.LOG/.TES tracker in the photo folders geotags photos that
@@ -7126,7 +7233,8 @@ def main():
                     if resolve_location(
                         cap.primary(),
                         meta_map.get(str(cap.primary().resolve()), {}),
-                        dir_gps, tracker_map)[2] == "none")
+                        dir_gps, tracker_map, nearby_map, nearby_window)[2]
+                    == "none")
                 if no_gps:
                     valid = sorted(set(db.regions()) | set(REGION_BBOXES)
                                    | set(REGION_POOLS))
@@ -7259,11 +7367,13 @@ def main():
                 tui.set(current=str(rel), processed=i - 1)
                 last = ""
                 try:
-                    # location: embedded GPS -> folder-mean GPS -> --region
+                    # location: embedded GPS -> tracker -> nearby -> folder-mean
+                    # -> --region
                     tui.set(stage="region", message="resolving region/month")
                     meta = meta_map.get(str(primary.resolve()), {})
-                    lat, lon, gps_src, alt = resolve_location(primary, meta, dir_gps,
-                                                              tracker_map)
+                    lat, lon, gps_src, alt = resolve_location(
+                        primary, meta, dir_gps, tracker_map, nearby_map,
+                        nearby_window)
                     if region_override is not None and gps_src == "none":
                         # user supplied a region for the GPS-less photos this run
                         region = region_override

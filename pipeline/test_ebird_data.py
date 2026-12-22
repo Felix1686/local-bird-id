@@ -558,7 +558,8 @@ def run():
         caps[2].primary(), meta[str(caps[2].primary().resolve())], {}, reg)
     check("photo outside the track window stays GPS-less",
           src2 == "none", src2)
-    # embedded GPS and folder-mean keep their existing priority over the tracker
+    # priority order: embedded > tracker > nearby > folder-mean (real
+    # per-photo positions beat the folder average)
     m = {"lat": 1.25, "lon": 103.9, "datetime": base_day + timedelta(hours=10)}
     lat, lon, src, alt = birdid.resolve_location(caps[0].primary(), m, {}, reg)
     check("embedded GPS still wins over the tracker",
@@ -566,8 +567,9 @@ def run():
     lat, lon, src, alt = birdid.resolve_location(
         caps[0].primary(), meta[str(caps[0].primary().resolve())],
         {f0.resolve(): (1.5, 103.5)}, reg)
-    check("folder-mean GPS still wins over the tracker",
-          src == "folder-mean" and lat == 1.5 and lon == 103.5)
+    check("tracker now beats folder-mean (per-photo beats the average)",
+          src == "tracker" and abs(lat - 1.3) < 1e-4
+          and abs(lon - 103.81) < 1e-4, f"{src} {lat} {lon}")
 
     # --- TES: the date comes from the file, so a tracker from a different
     #         day is NOT re-dated to match the photos (no inference) ---

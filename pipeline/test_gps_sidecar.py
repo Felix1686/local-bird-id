@@ -172,6 +172,63 @@ def run():
     check("sub-threshold gap interpolates (no jump)",
           abs(lat - 52.005) < 1e-6 and abs(alt - 101.0) < 1e-6, f"{lat},{alt}")
 
+    print("\n== nearby GPS: time-adjacent sibling fallback ==")
+    # compute_nearby_gps keeps only real embedded-GPS photos with a datetime.
+    nm = birdid.compute_nearby_gps({
+        "/a/1.jpg": {"lat": 52.0, "lon": 13.0, "datetime": datetime(2026, 1, 5, 8, 0, 0)},
+        "/a/2.jpg": {"lat": 52.1, "lon": 13.1, "datetime": datetime(2026, 1, 5, 8, 10, 0)},
+        "/a/3.jpg": {"lat": None, "lon": None, "datetime": datetime(2026, 1, 5, 8, 5, 0)},
+        "/a/4.jpg": {"lat": 52.2, "lon": 13.2, "datetime": None},   # no time -> dropped
+        "/b/5.jpg": {"lat": 51.0, "lon": 12.0, "datetime": datetime(2026, 1, 5, 9, 0, 0)},
+    })
+    fa, fb = Path("/a"), Path("/b")
+    check("nearby keeps only embedded-GPS photos with a datetime",
+          sorted(str(k) for k in nm) == ["/a", "/b"]
+          and len(nm[fa]) == 2 and len(nm[fb]) == 1, f"{nm}")
+    check("nearby list is time-ordered",
+          nm[fa] == [(datetime(2026, 1, 5, 8, 0, 0), 52.0, 13.0),
+                     (datetime(2026, 1, 5, 8, 10, 0), 52.1, 13.1)],
+          f"{nm[fa]}")
+    w = timedelta(minutes=10)
+    # interpolated between the two bracketing siblings (midpoint at 8:05).
+    got = birdid._nearby_lookup(nm, fa, datetime(2026, 1, 5, 8, 5, 0), w)
+    check("nearby interpolates between the bracketing siblings",
+          got is not None and abs(got[0] - 52.05) < 1e-9
+          and abs(got[1] - 13.05) < 1e-9, repr(got))
+    # one side in range (8:02) -> weighted interpolation still lands between.
+    got = birdid._nearby_lookup(nm, fa, datetime(2026, 1, 5, 8, 2, 0), w)
+    check("nearby uses the in-range bracket(s) (weighted)",
+          got is not None and 52.0 < got[0] < 52.05, repr(got))
+    # outside the window on both sides -> None.
+    check("nearby out-of-window on both sides -> None",
+          birdid._nearby_lookup(nm, fa, datetime(2026, 1, 5, 8, 30, 0), w) is None)
+    # window disabled (None) -> never borrows.
+    check("nearby disabled (None window) -> None",
+          birdid._nearby_lookup(nm, fa, datetime(2026, 1, 5, 8, 5, 0), None) is None)
+    # resolve_location: embedded > tracker > nearby > folder-mean.
+    nb = {fa: nm[fa]}
+    m_none = {"lat": None, "lon": None, "datetime": datetime(2026, 1, 5, 8, 5, 0)}
+    lat, lon, src, alt = birdid.resolve_location(fa / "p.jpg", m_none, {}, {},
+                                                 nb, w)
+    check("resolve_location returns the nearby source + coords",
+          src == "nearby" and abs(lat - 52.05) < 1e-9 and alt is None,
+          f"{src} {lat} {lon} alt={alt}")
+    m_emb = dict(m_none); m_emb["lat"] = 1.0; m_emb["lon"] = 2.0
+    _, _, src, _ = birdid.resolve_location(fa / "p.jpg", m_emb, {}, {}, nb, w)
+    check("embedded GPS still beats nearby", src == "embedded", src)
+    trk_nb = [(datetime(2026, 1, 5, 8, 0, 0), 48.0, 11.0, 500.0),
+              (datetime(2026, 1, 5, 8, 10, 0), 48.0, 11.0, 500.0)]
+    ti_nb = birdid._TrackerInfo(fa, fa / "t.gpx", "gpx", trk_nb); ti_nb.offset = 0.0
+    _, _, src, _ = birdid.resolve_location(
+        fa / "p.jpg", m_none, {}, {str(fa): ti_nb}, nb, w)
+    check("tracker beats nearby", src == "tracker", src)
+    _, _, src, _ = birdid.resolve_location(
+        fa / "p.jpg", m_none, {fa: (1.5, 103.5)}, {}, nb, w)
+    check("nearby beats folder-mean", src == "nearby", src)
+    _, _, src, _ = birdid.resolve_location(
+        fa / "p.jpg", m_none, {fa: (1.5, 103.5)}, {})
+    check("folder-mean still resolves without nearby", src == "folder-mean", src)
+
     print("\n== track parsers capture elevation ==")
     gpx = """<?xml version="1.0"?>
 <gpx version="1.1"><trk><trkseg>
@@ -286,6 +343,20 @@ def run():
               birdid._find(tree, "//exif:GPSLatitude") == []
               and birdid._find(tree, "//photoshop:City") == []
               and birdid._find(tree, "//bird:hotspot") == [])
+        # nearby is a REAL per-photo position: GPS + place names + hotspot are
+        # written, altitude stays unknown (a borrowed position has no elevation).
+        s3 = tmp / "C.xmp"
+        birdid.write_sidecar(s3, {"species": "Coal Tit"}, "DE", 11,
+                             datetime(2026, 11, 21, 15, 29, 41), "done", Cfg(),
+                             dt_utc="2026-11-21T15:29:41+01:00",
+                             lat=52.4877, lon=13.4052, gps_src="nearby", alt=None)
+        tree = birdid._xmp_tree(s3)
+        check("nearby writes GPS + place names (real per-photo position)",
+              birdid._find(tree, "//exif:GPSLatitude/text()") == ["52,29.262000N"]
+              and birdid._find(tree, "//photoshop:City/text()") == ["Kreuzberg"]
+              and birdid._find(tree, "//bird:hotspot/text()") == ["Tiergarten, Berlin"])
+        check("nearby writes NO altitude (borrowed position has no elevation)",
+              birdid._find(tree, "//exif:GPSAltitude") == [])
 
     print("\n== upgrade_sidecars: GPS backfill ==")
     with tempfile.TemporaryDirectory(prefix="birdid-upg-") as tmpd:
@@ -391,6 +462,77 @@ def run():
         check("frozen sidecar is still frozen after the upgrade",
               birdid.sidecar_frozen(frozen) is True)
 
+    print("\n== upgrade_sidecars: nearby backfill + DJI already-current ==")
+    with tempfile.TemporaryDirectory(prefix="birdid-upgnb-") as tmpd:
+        tmp = Path(tmpd)
+        hdir = fixture_hotspots(tmp)
+        # Neighbour with embedded GPS at 08:00 (already current).
+        nb = tmp / "NB.jpg"; write_tiny_jpeg(nb)
+        subprocess.run(["exiftool", "-q",
+                        "-DateTimeOriginal=2026:11:21 08:00:00",
+                        "-OffsetTimeOriginal=+01:00",
+                        "-GPSLatitude=52.4877", "-GPSLongitude=13.4052",
+                        "-GPSAltitude=35.5", str(nb)],
+                       check=True, capture_output=True)
+        birdid.write_sidecar(tmp / "NB.xmp", {"species": "Coal Tit"}, "DE", 11,
+                             datetime(2026, 11, 21, 8, 0, 0), "done", Cfg(),
+                             dt_utc="2026-11-21T08:00:00+01:00",
+                             lat=52.4877, lon=13.4052, gps_src="embedded", alt=35.5)
+        # Target photo WITHOUT GPS at 08:03 -> should borrow the neighbour's GPS.
+        tg = tmp / "TG.jpg"; write_tiny_jpeg(tg)
+        subprocess.run(["exiftool", "-q",
+                        "-DateTimeOriginal=2026:11:21 08:03:00",
+                        "-OffsetTimeOriginal=+01:00", str(tg)],
+                       check=True, capture_output=True)
+        tgs = tmp / "TG.xmp"
+        birdid.write_sidecar(tgs, {"species": "Blue Tit"}, "DE", 11,
+                             datetime(2026, 11, 21, 8, 3, 0), "done", Cfg(),
+                             dt_utc=None)   # current version, no GPS written
+        # DJI-style: GPS recorded, NO timezone offset (no tz evidence), current.
+        dj = tmp / "DJI_0001.jpg"; write_tiny_jpeg(dj)
+        subprocess.run(["exiftool", "-q",
+                        "-DateTimeOriginal=2026:11:21 20:30:42",
+                        "-GPSLatitude=53.5", "-GPSLongitude=12.434",
+                        "-GPSAltitude=71.9", str(dj)],
+                       check=True, capture_output=True)
+        djs = tmp / "DJI_0001.xmp"
+        birdid.write_sidecar(djs, {"species": "Blackbird"}, "DE", 11,
+                             datetime(2026, 11, 21, 20, 30, 42), "done", Cfg(),
+                             dt_utc=None, lat=53.5, lon=12.434,
+                             gps_src="embedded", alt=71.9)
+        # Genuinely empty: current sidecar, photo has NO time AND NO GPS.
+        em = tmp / "EMPTY.jpg"; write_tiny_jpeg(em)
+        birdid.write_sidecar(tmp / "EMPTY.xmp", {"species": "Great Tit"}, "DE",
+                             11, datetime(2026, 11, 21, 8, 3, 0), "done", Cfg(),
+                             dt_utc=None)
+        rep = StubReport()
+        up, sk = birdid.upgrade_sidecars(tmp, hdir, report=rep,
+                                         nearby_window=timedelta(minutes=10))
+        check("nearby backfill upgraded the GPS-less target (neighbour GPS)",
+              up >= 1, f"upgraded={up}")
+        t = birdid._xmp_tree(tgs)
+        check("nearby backfill wrote GPS + place names onto the target",
+              birdid._find(t, "//exif:GPSLatitude/text()") == ["52,29.262000N"]
+              and birdid._find(t, "//photoshop:City/text()") == ["Kreuzberg"])
+        check("nearby backfill wrote NO altitude",
+              birdid._find(t, "//exif:GPSAltitude") == [])
+        check("DJI-style + empty sidecars report already-current, not a scary line",
+              rep.skip_reasons.get("nothing-to-write", 0) == 0
+              and rep.skip_reasons.get("already-current", 0) >= 2,
+              str(rep.skip_reasons))
+        check("no misleading per-file nothing-to-write lines",
+              all("nothing" not in tx for _, tx in rep.skip_lines),
+              str(rep.skip_lines))
+        t = birdid._xmp_tree(djs)
+        check("DJI sidecar was not rewritten (GPS already recorded, no tz)",
+              birdid._find(t, "//exif:GPSLatitude/text()") == ["53,30.000000N"]
+              and birdid._find(t, "//bird:pipelineVersion/text()")
+              == [birdid.PIPELINE_VERSION]
+              and birdid._find(t, "//exif:DateTimeOriginal") == [])
+        up2, _ = birdid.upgrade_sidecars(tmp, hdir, nearby_window=timedelta(minutes=10))
+        check("second nearby upgrade run is a no-op",
+              up2 == 0, f"upgraded={up2}")
+
     print("\n== upgrade_sidecars: skip reporting + progress ==")
     with tempfile.TemporaryDirectory(prefix="birdid-upgrep-") as tmpd:
         tmp = Path(tmpd)
@@ -420,8 +562,9 @@ def run():
             '</rdf:Description></rdf:RDF></x:xmpmeta>')
         # unreadable: invalid XML
         (tmp / "D.xmp").write_text("this is not xml at all <<<")
-        # nothing-to-write: current-version bird sidecar with no capture time
-        # and no sibling photo -> eligible in scan, nothing changes in write.
+        # empty-but-current: current-version bird sidecar with no capture time
+        # and no sibling photo -> nothing actionable to write, genuinely done
+        # (this is the honest outcome: an "already current", not a scary error).
         nop = tmp / "E.xmp"
         birdid.write_sidecar(nop, {"species": "Great Tit"}, "DE", 11,
                              datetime(2026, 11, 20, 8, 0, 0), "done", Cfg(),
@@ -443,18 +586,23 @@ def run():
         check("one sidecar upgraded", up == 1, f"upgraded={up}")
         check("five sidecars skipped across the reason branches",
               sk == 5, f"skipped={sk}")
+        # E.xmp (empty current sidecar) is honestly "already current" now — the
+        # misleading "nothing to write" label no longer fires for files that
+        # simply have nothing actionable to write.
         check("skip reasons all present with the right counts",
-              rep.skip_reasons == {"already-current": 1, "not-bird": 1,
-                                   "unreadable": 1, "nothing-to-write": 1,
-                                   "write-error": 1},
+              rep.skip_reasons == {"already-current": 2, "not-bird": 1,
+                                   "unreadable": 1, "write-error": 1},
               str(rep.skip_reasons))
         paths = [p for p, _ in rep.skip_lines]
         check("every non-trivial skip got a per-file line",
-              set(paths) == {"C.xmp", "D.xmp", "E.xmp", "F.xmp"},
+              set(paths) == {"C.xmp", "D.xmp", "F.xmp"},
               str(rep.skip_lines))
         check("already-current is counted only, never a per-file line",
-              "B.xmp" not in paths
+              "B.xmp" not in paths and "E.xmp" not in paths
               and all("already" not in t for _, t in rep.skip_lines),
+              str(rep.skip_lines))
+        check("nothing-to-write never fires as a misleading label",
+              all("nothing" not in t for _, t in rep.skip_lines),
               str(rep.skip_lines))
         texts = dict(rep.skip_lines)
         check("unreadable reason names the parse failure",
