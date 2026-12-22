@@ -87,6 +87,28 @@ def fixture_hotspots(tmp: Path) -> Path:
     return hdir
 
 
+class StubReport:
+    """Records what a real _UpgradeReport would emit (progress + per-reason
+    skip breakdown + per-file skip details)."""
+
+    def __init__(self):
+        self.progress_calls = []        # (stage, done, total)
+        self.plain_lines = []
+        self.skip_reasons = {}
+        self.skip_lines = []            # (path, text)
+
+    def progress(self, stage, done, total, message=""):
+        self.progress_calls.append((stage, done, total))
+
+    def plain_line(self, text):
+        self.plain_lines.append(text)
+
+    def skip(self, path, reason, text):
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+        if reason in birdid._SKIP_DETAIL_REASONS:
+            self.skip_lines.append((path, text))
+
+
 def run():
     print("\n== GPS XMP formatting helpers ==")
     check("_gps_xmp_pair north/east",
@@ -368,6 +390,85 @@ def run():
               == ["Great Tit"])
         check("frozen sidecar is still frozen after the upgrade",
               birdid.sidecar_frozen(frozen) is True)
+
+    print("\n== upgrade_sidecars: skip reporting + progress ==")
+    with tempfile.TemporaryDirectory(prefix="birdid-upgrep-") as tmpd:
+        tmp = Path(tmpd)
+        # eligible to upgrade: photo (with EXIF date) + old sidecar
+        ph = tmp / "A.jpg"; write_tiny_jpeg(ph)
+        subprocess.run(["exiftool", "-q", "-DateTimeOriginal=2026:11:21 15:29:41",
+                        str(ph)], check=True, capture_output=True)
+        s = tmp / "A.xmp"
+        birdid.write_sidecar(s, {"species": "Coal Tit"}, "DE", 11,
+                             datetime(2026, 11, 21, 15, 29, 41), "done", Cfg(),
+                             dt_utc=None)
+        tree = birdid._xmp_tree(s)
+        desc = birdid._find(tree, "//rdf:Description")[0]
+        birdid._set_text(desc, "pipelineVersion", birdid.BIRD_NS, "1.0.3")
+        birdid._write_xmp(s, tree)
+        # already current: fresh 1.1.1 sidecar with a capture time
+        cur = tmp / "B.xmp"
+        birdid.write_sidecar(cur, {"species": "Blue Tit"}, "DE", 11,
+                             datetime(2026, 11, 21, 8, 0, 0), "done", Cfg(),
+                             dt_utc="2026-11-21T08:00:00+01:00")
+        # foreign XMP: rdf:Description but no bird:* tags
+        (tmp / "C.xmp").write_text(
+            '<?xml version="1.0"?><x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about=""><xmp:Rating '
+            'xmlns:xmp="http://ns.adobe.com/xap/1.0/">5</xmp:Rating>'
+            '</rdf:Description></rdf:RDF></x:xmpmeta>')
+        # unreadable: invalid XML
+        (tmp / "D.xmp").write_text("this is not xml at all <<<")
+        # nothing-to-write: current-version bird sidecar with no capture time
+        # and no sibling photo -> eligible in scan, nothing changes in write.
+        nop = tmp / "E.xmp"
+        birdid.write_sidecar(nop, {"species": "Great Tit"}, "DE", 11,
+                             datetime(2026, 11, 20, 8, 0, 0), "done", Cfg(),
+                             dt_utc=None)
+        # write-error: eligible sidecar whose file is read-only
+        ro = tmp / "F.xmp"
+        birdid.write_sidecar(ro, {"species": "Marsh Tit"}, "DE", 11,
+                             datetime(2026, 11, 20, 8, 0, 0), "done", Cfg(),
+                             dt_utc=None)
+        tree = birdid._xmp_tree(ro)
+        desc = birdid._find(tree, "//rdf:Description")[0]
+        birdid._set_text(desc, "pipelineVersion", birdid.BIRD_NS, "1.0.3")
+        birdid._write_xmp(ro, tree)
+        ro.chmod(0o444)   # un-writable -> _write_xmp fails (PermissionError)
+
+        rep = StubReport()
+        up, sk = birdid.upgrade_sidecars(tmp, None, report=rep)
+        ro.chmod(0o644)   # restore so the temp dir can be cleaned up
+        check("one sidecar upgraded", up == 1, f"upgraded={up}")
+        check("five sidecars skipped across the reason branches",
+              sk == 5, f"skipped={sk}")
+        check("skip reasons all present with the right counts",
+              rep.skip_reasons == {"already-current": 1, "not-bird": 1,
+                                   "unreadable": 1, "nothing-to-write": 1,
+                                   "write-error": 1},
+              str(rep.skip_reasons))
+        paths = [p for p, _ in rep.skip_lines]
+        check("every non-trivial skip got a per-file line",
+              set(paths) == {"C.xmp", "D.xmp", "E.xmp", "F.xmp"},
+              str(rep.skip_lines))
+        check("already-current is counted only, never a per-file line",
+              "B.xmp" not in paths
+              and all("already" not in t for _, t in rep.skip_lines),
+              str(rep.skip_lines))
+        texts = dict(rep.skip_lines)
+        check("unreadable reason names the parse failure",
+              texts.get("D.xmp") == "unreadable sidecar (could not parse XMP)",
+              str(texts.get("D.xmp")))
+        check("not-bird reason names the missing bird namespace",
+              texts.get("C.xmp") == "not a birdid sidecar (no bird:* tags)",
+              str(texts.get("C.xmp")))
+        check("write-error reason carries the exception",
+              (texts.get("F.xmp") or "").startswith("write error ("),
+              str(texts.get("F.xmp")))
+        stages = {s for s, _, _ in rep.progress_calls}
+        check("progress fired across scan/exif/upgrade phases",
+              {"scan", "exif", "upgrade"} <= stages, str(stages))
 
     print("\n============================================")
     if FAILURES:

@@ -4517,7 +4517,64 @@ def _version_tuple(v: str) -> tuple[int, ...]:
     return tuple(out)
 
 
-def upgrade_sidecars(root: Path, data_dir: Path | None = None) -> tuple[int, int]:
+# Skip reporting for --upgrade-sidecars. Each reason a sidecar is passed over
+# maps to a short label; reasons in _SKIP_DETAIL_REASONS also get a per-file
+# console line (the genuinely interesting cases), while the rest are counted
+# only — "already-current" is the normal outcome and can be thousands of files.
+_SKIP_LABELS = {
+    "already-current": "already current",
+    "not-bird": "not a birdid sidecar",
+    "unreadable": "unreadable sidecar",
+    "write-error": "write error",
+    "nothing-to-write": "nothing to write",
+}
+_SKIP_DETAIL_REASONS = ("not-bird", "unreadable", "write-error", "nothing-to-write")
+
+
+def _rel_display(root: Path, path: Path) -> str:
+    """Path as shown in console output: relative to the scanned root."""
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+class _UpgradeReport:
+    """Plain-text reporter for --upgrade-sidecars (no curses): inline progress
+    lines plus a per-reason skip breakdown and per-file skip details.
+
+    ``progress`` mirrors ``TUI.progress``'s non-curses branch so the output
+    convention is identical to the main run: an in-place '\\r[label] i/N pct%'
+    line on a real terminal, one newline-terminated line per update when piped.
+    """
+
+    def __init__(self):
+        self.skip_reasons: dict[str, int] = {}
+        self.skip_lines: list[tuple[str, str]] = []   # (path, human text)
+
+    def progress(self, stage: str, done: int, total: int, message: str = ""):
+        label = stage or "step"
+        pct = f"{100.0 * done / total:3.0f}%" if total else "?"
+        if sys.stdout.isatty():
+            print(f"\r[{label}] {done}/{total} {pct}   ", end="", flush=True)
+            if total and done >= total:
+                print(flush=True)   # finish the line once the step completes
+        else:
+            print(f"[{label}] {done}/{total} {pct}", flush=True)
+
+    def plain_line(self, text):
+        print(text, flush=True)
+
+    def skip(self, path: str, reason: str, text: str):
+        """Record a skipped sidecar: reason count, plus a per-file line for the
+        non-trivial reasons."""
+        self.skip_reasons[reason] = self.skip_reasons.get(reason, 0) + 1
+        if reason in _SKIP_DETAIL_REASONS:
+            self.skip_lines.append((path, text))
+
+
+def upgrade_sidecars(root: Path, data_dir: Path | None = None,
+                     report=None) -> tuple[int, int]:
     """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
 
     A sidecar needs upgrading when it carries bird data AND was written by an
@@ -4539,22 +4596,45 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None) -> tuple[int, int
     re-processing the same files forever. A sidecar that cannot be read or has
     no sibling photo is skipped, never fatal.
 
+    ``report`` (optional) is an object with ``progress(stage, done, total,
+    message)``, ``plain_line(text)`` and ``skip(path, reason, text)`` methods
+    that surfaces live progress and per-file skip details; when omitted the
+    pass runs silently but still returns the ``(upgraded, skipped)`` counts.
+    Skips are tallied per reason — "already-current" (the normal case),
+    "not-bird" (foreign XMP), "unreadable" (parse failure), "write-error" and
+    "nothing-to-write" — and the non-trivial ones are reported per file.
+
     Returns ``(upgraded, skipped)``.
     """
     current = _version_tuple(PIPELINE_VERSION)
     upgraded = 0
     skipped = 0
+
+    def _skip(sidecar: Path, reason: str, detail: str = ""):
+        nonlocal skipped
+        skipped += 1
+        if report is not None:
+            label = _SKIP_LABELS.get(reason, reason)
+            text = f"{label}{f' ({detail})' if detail else ''}"
+            report.skip(_rel_display(root, sidecar), reason, text)
+
     # First pass: find the sidecars that need upgrading and the sibling photo
     # for each (one batched EXIF read below, mirroring the main run, so the
     # folder-mean + tracker GPS resolution is identical to a fresh run's).
     sidecars: list[Path] = []
     photo_map: dict[Path, Path | None] = {}
-    for sidecar in sorted(root.rglob("*.xmp")):
+    scanned = sorted(root.rglob("*.xmp"))
+    for i, sidecar in enumerate(scanned, 1):
+        if report is not None:
+            report.progress("scan", i, len(scanned), _rel_display(root, sidecar))
         try:
             tree = _xmp_tree(sidecar)
+            if tree is None:
+                _skip(sidecar, "unreadable", "could not parse XMP")
+                continue
             descs = _find(tree, "//rdf:Description")
             if not descs:
-                skipped += 1
+                _skip(sidecar, "unreadable", "no rdf:Description block")
                 continue
             desc = descs[0]
             ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
@@ -4562,29 +4642,41 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None) -> tuple[int, int
             has_bird = any(el.tag.startswith(f"{{{BIRD_NS}}}")
                            for el in desc)
             has_exif_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal") is not None
-            if not (has_bird and (_version_tuple(ver) < current or not has_exif_dt)):
-                skipped += 1
+            if not has_bird:
+                _skip(sidecar, "not-bird", "no bird:* tags")
+                continue
+            if not (_version_tuple(ver) < current or not has_exif_dt):
+                _skip(sidecar, "already-current")
                 continue
             photo = _photo_for_sidecar(sidecar)
             sidecars.append(sidecar)
             photo_map[sidecar] = photo
-        except Exception:  # noqa: BLE001 - one bad sidecar must not abort the pass
-            skipped += 1
+        except Exception as e:  # noqa: BLE001 - one bad sidecar must not abort the pass
+            _skip(sidecar, "unreadable", f"parse error: {e}")
     if not sidecars:
         return upgraded, skipped
     pending_photos = [p for p in photo_map.values() if p is not None]
-    meta_map = read_exif_batch(pending_photos) if pending_photos else {}
+    on_progress = None
+    if report is not None and pending_photos:
+        on_progress = lambda done, total: report.progress("exif", done, total)
+    meta_map = read_exif_batch(pending_photos, on_progress=on_progress) \
+        if pending_photos else {}
     dir_gps = compute_dir_gps(meta_map)
     tracker_map, _tracker_notes = (
         build_tracker_registry(pending_photos, meta_map) if pending_photos else ({}, []))
 
     # Second pass: resolve + write each upgraded sidecar.
-    for sidecar in sidecars:
+    for i, sidecar in enumerate(sidecars, 1):
+        if report is not None:
+            report.progress("upgrade", i, len(sidecars), _rel_display(root, sidecar))
         try:
             tree = _xmp_tree(sidecar)
+            if tree is None:
+                _skip(sidecar, "unreadable", "could not parse XMP")
+                continue
             descs = _find(tree, "//rdf:Description")
             if not descs:
-                skipped += 1
+                _skip(sidecar, "unreadable", "no rdf:Description block")
                 continue
             desc = descs[0]
             ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
@@ -4622,9 +4714,10 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None) -> tuple[int, int
                 _write_xmp(sidecar, tree)
                 upgraded += 1
             else:
-                skipped += 1
-        except Exception:  # noqa: BLE001 - one bad sidecar must not abort the pass
-            skipped += 1
+                _skip(sidecar, "nothing-to-write",
+                      "no capture time or GPS resolved from the photo")
+        except Exception as e:  # noqa: BLE001 - one bad sidecar must not abort the pass
+            _skip(sidecar, "write-error", f"{e}")
     return upgraded, skipped
 
 
@@ -6716,10 +6809,20 @@ def main():
         if args.dry_run:
             print("birdid: --upgrade-sidecars with --dry-run: no sidecars changed")
             return
-        upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir))
-        print(f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
-              f"{PIPELINE_VERSION}"
-              + (f" ({skipped} skipped)" if skipped else ""))
+        report = _UpgradeReport()
+        report.plain_line(f"birdid: upgrading bird sidecars under {root} to "
+                          f"pipeline {PIPELINE_VERSION}")
+        upgraded, skipped = upgrade_sidecars(root, Path(args.data_dir), report=report)
+        line = (f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
+                f"{PIPELINE_VERSION}")
+        if skipped:
+            breakdown = ", ".join(
+                f"{n} {_SKIP_LABELS.get(r, r)}"
+                for r, n in sorted(report.skip_reasons.items()))
+            line += f" ({skipped} skipped: {breakdown})"
+        report.plain_line(line)
+        for path, text in report.skip_lines:
+            report.plain_line(f"birdid:   skipped {path}: {text}")
         return
 
     # --- user confirmation (set/clear bird:confirmed) - no model run ---
