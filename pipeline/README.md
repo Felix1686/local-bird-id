@@ -482,6 +482,46 @@ target a single capture (base name, e.g. `IMG_1234`) instead of the whole
 folder. Confirmed captures are recorded in the manifest with a `confirmed`
 entry so reports and review lists can reflect them.
 
+## DarwinCore auto-import (v1.5.0)
+
+birdid used to *respect* a foreign DarwinCore identification (it froze the
+sidecar) but never record **which** species it was — a photo you identified in
+IMatch / Lightroom / digiKam showed up frozen/"confirmed" but with birdid's old
+verdict. Since v1.5.0 the pipeline **imports** the identification on every
+normal run, automatically:
+
+- a **species name** — `dwc:Taxon/dwc:scientificName` or
+  `dwc:Identification/dwc:verbatimIdentification` — is resolved and imported as
+  a **confirmation**: `bird:confirmed` + top species at 100% + status `done` +
+  the standard dwc mirror, exactly like a local `--confirm`. The trigger
+  deliberately does **not** require `dwc:identificationVerificationStatus`
+  (most photo tools don't write it) — the presence of the identification itself
+  is the trigger.
+- a **species-less ladder** — a `dwc:Taxon` block with
+  `dwc:kingdom`/`phylum`/`dwc:class`/... but no species name — is imported as a
+  **group-partial pin** (`bird:status=partial`, re-runnable prefixed to the
+  group). A coarse group *name* ("mammal", "a photo of a mammal") routes to the
+  same pin; the Human group (a complete species) imports as a full
+  confirmation.
+- **resolution** tries the bundled eBird taxonomy first, then the **viewer's
+  optional Catalogue of Life store** (read-only, auto-discovered at
+  `~/.local/share/com.birdid.viewer/taxonomy/tree-of-life.sqlite`, override
+  with `--dwc-taxonomy` / `$BIRDID_DWC_TAXONOMY`). An unresolvable name is
+  **skipped** — left as-is, never guessed.
+- a foreign identification **wins** over birdid's own auto-verdict
+  (done/low-confidence), because it is a human's assignment made in another
+  tool. It never touches a birdid **confirmation** (`bird:confirmed`), a
+  birdid **group-partial** (`bird:status=partial`) or a multi-bird capture —
+  those are birdid's own records.
+- it is automatic (no flag) and idempotent (an imported capture is exempt on
+  every later run). Opt out per run with `--no-dwc-import`.
+
+```bash
+birdid ~/Pictures/birds                 # foreign dwc identifications auto-import
+birdid ~/Pictures/birds --no-dwc-import # keep the old freeze-only behaviour
+birdid ~/Pictures/birds --dry-run       # list what would be imported, write nothing
+```
+
 ## Group-partial confirmation (`bird:status = partial`)
 
 A *partial* confirmation is a middle step between "nothing" and "confirmed":

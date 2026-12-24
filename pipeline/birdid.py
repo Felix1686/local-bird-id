@@ -133,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.4.0"
+PIPELINE_VERSION = "1.5.0"
 
 
 def _git_commit_short() -> str | None:
@@ -701,6 +701,81 @@ def normalize_species(name: str, tax: dict[str, str]):
             if cl != nl and cl.endswith(nl):
                 return common, sci
     return name, ""
+
+
+# --------------------------------------------------------------------------
+# Viewer Catalogue-of-Life store (dwc auto-import resolution, v1.5.0)
+# --------------------------------------------------------------------------
+# The viewer's OPTIONAL whole-tree-of-life taxonomy store (Catalogue of Life)
+# is a read-only SQLite database in the viewer's per-user app-data dir. The
+# pipeline uses it to resolve dwc-imported species names that the bundled eBird
+# taxonomy does not know (mammals, plants, a "Cat" BioCLIP label, ...). It is
+# purely optional: a missing store simply disables the CoL fallback. The
+# pipeline never writes to it.
+
+def _dwc_taxonomy_store(override: str | None = None):
+    """Path of the viewer's optional Catalogue of Life taxonomy store, or None.
+
+    ``--dwc-taxonomy`` (or ``$BIRDID_DWC_TAXONOMY``) overrides the
+    auto-discovered per-user app-data location (Linux / macOS / Windows in
+    that order). A store that does not exist yields None — resolution then
+    never falls back to CoL. """
+    if not override:
+        override = os.environ.get("BIRDID_DWC_TAXONOMY")
+    if override:
+        p = Path(override).expanduser()
+        return p if p.is_file() else None
+    for cand in (
+            Path.home() / ".local/share/com.birdid.viewer/taxonomy/tree-of-life.sqlite",
+            Path.home() / "Library/Application Support/com.birdid.viewer/taxonomy/tree-of-life.sqlite",
+            Path.home() / "AppData/Roaming/com.birdid.viewer/taxonomy/tree-of-life.sqlite"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_col_species(db, name: str):
+    """Resolve a species name in the viewer's Catalogue of Life store.
+
+    Returns ``(scientific, {kingdom..genus ladder})`` or None. The vernacular
+    (common-name) table is tried first, then the taxon (scientific-name)
+    table — both key on the same whitespace-collapsed lowercase form the
+    viewer stores. The ladder is the store's lineage row for that species.
+    Read-only and best-effort: any error (missing table, unreadable file,
+    no match) yields None, never an exception. """
+    if not db:
+        return None
+    key = " ".join((name or "").strip().lower().split())
+    if not key:
+        return None
+    try:
+        import sqlite3
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                "SELECT scientific, lineage_id FROM vernacular WHERE name = ?",
+                (key,)).fetchone()
+            if not row:
+                row = con.execute(
+                    "SELECT name, lineage_id FROM taxon WHERE name = ?",
+                    (key,)).fetchone()
+            if not row:
+                return None
+            sci, lid = row[0], row[1]
+            lin = con.execute(
+                'SELECT kingdom, phylum, class, "order", family, genus '
+                "FROM lineage WHERE id = ?", (lid,)).fetchone()
+            ladder = {}
+            if lin:
+                for rank, val in zip(
+                        ("kingdom", "phylum", "class", "order", "family", "genus"), lin):
+                    if val:
+                        ladder[rank] = str(val)
+            return sci, ladder
+        finally:
+            con.close()
+    except Exception:
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -5544,6 +5619,151 @@ def _set_partial(sidecar: Path, label: str, *, photographer: str = "",
     _write_xmp(sidecar, root)
 
 
+# --------------------------------------------------------------------------
+# DarwinCore auto-import (v1.5.0)
+# --------------------------------------------------------------------------
+# Photos identified in other DarwinCore-aware software (IMatch, Lightroom,
+# digiKam, ...) carry a standard dwc:Identification / dwc:Taxon block that
+# birdid previously froze-but-ignored: the freeze respected the external human
+# verdict, but birdid never recorded WHICH species it was. Auto-import reads
+# that block on every normal run and records the verdict birdid-style — a full
+# identification (a species name present) is imported as a user confirmation
+# (bird:confirmed, 100%), a species-less group ladder as a group-partial pin.
+#
+# The trigger deliberately does NOT require dwc:identificationVerificationStatus
+# (most tools don't write it) — the presence of the identification itself is
+# the trigger. A foreign identification WINS over birdid's own auto-verdict
+# (done/low-confidence): it is a human's assignment made in another tool. It
+# never overrides a birdid CONFIRMATION (bird:confirmed) — the caller only
+# invokes this on sidecars that are not birdid-confirmed and not birdid
+# group-partials. Resolution: eBird taxonomy first, then the viewer's optional
+# Catalogue of Life store (_resolve_col_species); an unresolvable species is
+# skipped (left as-is, never guessed).
+
+def import_dwc_if_foreign(sidecar: Path, taxonomy: dict,
+                          taxonomy_path: Path | None,
+                          data_dir: Path | None,
+                          manifest: dict | None = None,
+                          col_store=None,
+                          dry_run: bool = False) -> str | None:
+    """Auto-import a foreign DarwinCore identification on ``sidecar``.
+
+    Returns the imported status (``'confirmed'`` or ``'partial'``), or None
+    when there is nothing importable. Reads the dwc block (any
+    ``rdf:Description``):
+
+      * a SPECIES name (``dwc:Taxon/dwc:scientificName`` or
+        ``dwc:Identification/dwc:verbatimIdentification``) is resolved against
+        the eBird taxonomy (falling back to the viewer's Catalogue of Life
+        store) and imported as a CONFIRMATION (``_set_confirmed``); a coarse
+        group name ("mammal", "a photo of a mammal") routes to the group pin;
+        an unresolvable species is skipped (returns None).
+      * a species-less ``dwc:Taxon`` ladder (kingdom/phylum/class/...) is
+        imported as a GROUP-PARTIAL pin (``_set_partial``).
+
+    ``dry_run`` inspects without writing — the would-be status is still
+    returned so a dry run can list what would be imported. On a confirmed
+    import the ``manifest`` (when given) records the capture as ``confirmed``,
+    exactly like ``--confirm``. """
+    # Never touch a sidecar birdid itself already owns: a user confirmation
+    # (bird:confirmed) or a group-partial pin (bird:status='partial'). Those
+    # are birdid's own records — a dwc block on them is birdid's OWN mirror
+    # (or a stale foreign one that lost to a later local verdict). Only an
+    # otherwise-uncommitted sidecar (no birdid verdict) is eligible. A
+    # multi-bird capture is also exempt: its verdicts live per-region, not in
+    # a whole-image dwc block, so a whole-image import could never match it.
+    if (sidecar_confirmed(sidecar) or sidecar_status(sidecar) == "partial"
+            or sidecar_multi(sidecar)):
+        return None
+    root = _xmp_tree(sidecar)
+    verbatim = ""
+    for el in _find(root, "//dwc:Identification/dwc:verbatimIdentification"):
+        if el.text and el.text.strip():
+            verbatim = el.text.strip()
+            break
+    sci = ""
+    tax_els = _find(root, "//dwc:Taxon")
+    ladder: dict[str, str] = {}
+    if tax_els:
+        el = tax_els[0].find(f"{{{DWC_NS}}}scientificName")
+        if el is not None and el.text and el.text.strip():
+            sci = el.text.strip()
+        for rank in ("kingdom", "phylum", "class", "order", "family", "genus"):
+            for el in tax_els[0].findall(f"{{{DWC_NS}}}{rank}"):
+                if el.text and el.text.strip():
+                    ladder[rank] = el.text.strip()
+                    break
+    if not (sci or verbatim or ladder):
+        return None
+
+    hier = load_taxonomy_hierarchy(taxonomy_path)
+    avibase_sci, _avibase_common = load_avibase(data_dir) if data_dir else ({}, {})
+    photographer = read_artist(_photo_for_sidecar(sidecar))
+
+    # ---- a species name is a FULL identification -> import as confirmed ----
+    if sci or verbatim:
+        name = (sci or verbatim).strip()
+        group = coarse_group_for(name)
+        if group:
+            # A coarse group: a complete-species group (Human / Homo sapiens)
+            # is a full confirmation in its user-confirmed ladder; a species-
+            # less group ("mammal") is a group-partial pin.
+            gl = group["ladder"]
+            if gl.get("genus") and gl.get("epithet"):
+                scientific = f"{gl['genus']} {gl['epithet']}".strip()
+                common = group["label"]
+                ladder = {**ladder, **gl}
+                if dry_run:
+                    return "confirmed"
+                _set_confirmed(sidecar, common, scientific,
+                               photographer=photographer, verbatim=verbatim,
+                               ladder=ladder, bird=False)
+                if manifest is not None:
+                    manifest.setdefault(str(sidecar), {})["confirmed"] = common
+                return "confirmed"
+            # species-less group -> partial pin
+            if dry_run:
+                return "partial"
+            _set_partial(sidecar, group["label"], photographer=photographer,
+                         verbatim=verbatim, ladder=gl)
+            return "partial"
+
+        common, scientific = normalize_species(name, taxonomy)
+        col = None
+        if not scientific:
+            col = _resolve_col_species(col_store, name)
+            if col:
+                scientific = col[0]
+                common = common if common and common.lower() != name.lower() else name
+                ladder = {**ladder, **col[1]}
+        if not scientific:
+            return None    # unresolvable — leave the sidecar untouched
+
+        order, family = hier.get(scientific.lower(), ("", ""))
+        bird = bool(scientific.lower() in hier)
+        if dry_run:
+            return "confirmed"
+        avibase_id = avibase_sci.get(scientific, "") if avibase_sci else ""
+        avibase_url = f"{AVIBASE_URL}{avibase_id}" if avibase_id else ""
+        _set_confirmed(sidecar, common or name, scientific,
+                       photographer=photographer, order=order, family=family,
+                       verbatim=verbatim, ladder=ladder or None,
+                       avibase_id=avibase_id, avibase_url=avibase_url,
+                       bird=bird)
+        if manifest is not None:
+            manifest.setdefault(str(sidecar), {})["confirmed"] = common or name
+        return "confirmed"
+
+    # ---- species-less dwc:Taxon ladder -> import as a group-partial pin ----
+    if dry_run:
+        return "partial"
+    label = ladder.get("class") or ladder.get("phylum") or ladder.get("kingdom") \
+        or ladder.get("order") or ladder.get("family") or "unknown group"
+    _set_partial(sidecar, label, photographer=photographer, verbatim=verbatim,
+                 ladder=ladder)
+    return "partial"
+
+
 def run_confirm(root: Path, photo: str | None, species: str | None,
                 unconfirm: bool, manifest_path: Path, taxonomy: dict,
                 taxonomy_path: Path | None = None,
@@ -6984,6 +7204,29 @@ def main():
                          "of truth. Deliberately opt-in so a plain upgrade run "
                          "never changes taxonomy unless asked to.")
 
+    # --- DarwinCore auto-import (v1.5.0) ---
+    # ON by default on every normal (scan/classify) run: a sidecar carrying a
+    # DarwinCore identification written by another photo tool (IMatch,
+    # Lightroom, digiKam, ...) is a human verdict made there, so it is
+    # imported birdid-style - a species name (dwc:Taxon/dwc:scientificName or
+    # dwc:Identification/dwc:verbatimIdentification) as a confirmation at 100%,
+    # a species-less dwc:Taxon ladder as a group-partial pin. It WINS over
+    # birdid's own auto-verdict (done/low-confidence), but never touches a
+    # birdid confirmation (bird:confirmed) or group-partial (bird:status=
+    # partial). Names are resolved against the eBird taxonomy first, then the
+    # viewer's OPTIONAL Catalogue-of-Life store; an unresolvable name is
+    # skipped (sidecar left as-is). Both flags are deliberate escape hatches.
+    ap.add_argument("--no-dwc-import", action="store_true",
+                    help="OPT-OUT: do not auto-import foreign DarwinCore "
+                         "identifications on this run (auto-import is ON by "
+                         "default).")
+    ap.add_argument("--dwc-taxonomy", default=None, metavar="PATH",
+                    help="override the auto-discovered viewer Catalogue of "
+                         "Life taxonomy store used to resolve dwc-imported "
+                         "species names the bundled eBird taxonomy does not "
+                         "know (default: the viewer's per-user "
+                         "tree-of-life.sqlite, or $BIRDID_DWC_TAXONOMY)")
+
     # --- user-confirmation commands (needs a photo folder) ---
     ap.add_argument("--confirm", metavar="SPECIES", default=None,
                     help="mark the matching sidecar(s) as user-confirmed with "
@@ -7363,6 +7606,15 @@ def main():
         print(f"generated (API-derived) tables in use: {', '.join(gen)} "
               "(gitignored - preferred over the curated seeds)")
 
+    # Optional viewer Catalogue-of-Life store for dwc auto-import resolution
+    # (v1.5.0). None when the viewer never installed it (or it was moved);
+    # auto-import then simply skips names the bundled eBird taxonomy can't
+    # resolve. Read-only — the pipeline never writes to the store.
+    col_store = _dwc_taxonomy_store(args.dwc_taxonomy)
+    if col_store:
+        print(f"dwc taxonomy store: {col_store.name} (viewer Catalogue of "
+              f"Life - resolves dwc-imported species outside eBird)")
+
     avibase_sci, avibase_common = load_avibase(data_dir)
     if avibase_sci:
         print(f"Avibase: {len(avibase_sci)} species ids loaded "
@@ -7446,9 +7698,38 @@ def main():
         partial_n = 0
         partial_only_skipped_n = 0
         multi_skipped_n = 0
+        dwc_confirmed_n = 0
+        dwc_partial_n = 0
         for i, cap in enumerate(captures, 1):
             tui.progress("status", i, len(captures),
                          "checking existing sidecars")
+            # --- DarwinCore auto-import (v1.5.0) --------------------------
+            # A sidecar written by another DarwinCore-aware tool (IMatch,
+            # Lightroom, digiKam, ...) carries a human verdict made THERE.
+            # Import it before classify_capture so the freshly-imported
+            # sidecar reads 'confirmed' (a full species) or 'partial' (a
+            # species-less ladder) and is never re-identified. Auto-import is
+            # automatic (no flag) and ON by default; --no-dwc-import opts out.
+            # import_dwc_if_foreign is idempotent: it skips sidecars birdid
+            # already owns (bird:confirmed / bird:status=partial), so an
+            # imported capture is exempt on every later run, and it writes
+            # nothing under --dry-run (the would-be status is still counted so
+            # the dry-run plan shows it).
+            if not args.no_dwc_import:
+                sc = cap.sidecar()
+                if sc.exists() and not sidecar_confirmed(sc) \
+                        and sidecar_status(sc) != "partial":
+                    try:
+                        dwc_st = import_dwc_if_foreign(
+                            sc, taxonomy, taxonomy_path, data_dir, manifest,
+                            col_store=col_store, dry_run=args.dry_run)
+                        if dwc_st == "confirmed":
+                            dwc_confirmed_n += 1
+                        elif dwc_st == "partial":
+                            dwc_partial_n += 1
+                    except Exception as e:   # noqa: BLE001 - never break a run
+                        tui.plain_line(f"  note: dwc import skipped for "
+                                       f"{sc.name}: {e}")
             status = classify_capture(cap, args.force)
             # A capture the viewer flagged 'contains multiple birds' is a
             # re-runnable request: under --multi it is ALWAYS queued for
@@ -7545,6 +7826,11 @@ def main():
                     f"as-bird: {as_bird_n} capture(s) flagged 'this is a bird' "
                     "(bird:asBird) queued - each identified through the bird "
                     "ladder, bypassing the coarse non-bird gate.")
+            if dwc_confirmed_n or dwc_partial_n:
+                summary_lines.append(
+                    f"dwc auto-import: {dwc_confirmed_n} confirmed, "
+                    f"{dwc_partial_n} partial (foreign DarwinCore "
+                    f"identifications recorded - not shown as pending).")
             for cap in pending[:20]:
                 summary_lines.append(f"  [pending] {cap.primary()} -> {cap.sidecar()}")
             if len(pending) > 20:
@@ -7559,6 +7845,23 @@ def main():
                 summary_lines.append(
                     "partial-only: no group-partial captures to re-identify "
                     f"({partial_only_skipped_n} skipped - not a group-partial).")
+            if dwc_confirmed_n or dwc_partial_n:
+                summary_lines.append(
+                    f"dwc auto-import: {dwc_confirmed_n} confirmed, "
+                    f"{dwc_partial_n} partial (foreign DarwinCore "
+                    f"identifications recorded).")
+                if not args.dry_run:
+                    # The dwc imports wrote confirmed/partial entries into the
+                    # in-memory manifest; with nothing pending the processing
+                    # loop (which normally saves it) never runs, so persist
+                    # the imports here or they'd be lost on the next run.
+                    try:
+                        save_manifest(manifest_path, manifest)
+                        manifest_saved = True
+                    except OSError as e:
+                        if not write_blocked:
+                            write_blocked = True
+                            write_blocked_err = str(e)
 
         if not summary_lines:
             # --- Phase 1.5: one batched EXIF read for ALL photos, then GPS means ---
@@ -8154,6 +8457,12 @@ def main():
                     f"{confirmed_n} confirmed, {nd_n} no-data, "
                     f"{nb_n} non-bird, "
                     f"{error_n} errors -> manifest {manifest_path}")
+            if dwc_confirmed_n or dwc_partial_n:
+                summary_lines.append(
+                    f"dwc auto-import: {dwc_confirmed_n} foreign DarwinCore "
+                    f"identification(s) recorded as confirmed, "
+                    f"{dwc_partial_n} as group-partial (written by other "
+                    f"photo software; birdid's own verdicts untouched).")
             if args.partial_only:
                 summary_lines.append(
                     "partial-only run: only group-partial captures were "
