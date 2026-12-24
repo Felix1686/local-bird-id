@@ -60,10 +60,19 @@ def viewer_write_args(sidecar: Path, tag_assignments: list[str]) -> list[str]:
 
 def viewer_read(sidecar: Path) -> dict:
     """The viewer's exact READ command (`exiftool_cmd`): -config - -G1 -j
-    -struct -XMP-bird:all -XMP-dwc:all, config piped on stdin."""
+    -struct -XMP-bird:all -XMP-dwc:all + the standard mirrored tags (time /
+    GPS / photoshop / iptcCore + v1.4.0 rating / label / camera / creator),
+    config piped on stdin."""
     out = subprocess.run(
         ["exiftool", "-config", "-", "-G1", "-j", "-struct",
-         "-XMP-bird:all", "-XMP-dwc:all", str(sidecar)],
+         "-XMP-bird:all", "-XMP-dwc:all", "-XMP-exif:DateTimeOriginal",
+         "-XMP-exif:GPSLatitude", "-XMP-exif:GPSLongitude",
+         "-XMP-exif:GPSAltitude", "-XMP-exif:GPSAltitudeRef",
+         "-XMP-xmp:Rating", "-XMP-xmp:Label",
+         "-XMP-tiff:Make", "-XMP-tiff:Model", "-XMP-aux:Lens",
+         "-XMP-exif:FNumber", "-XMP-exif:ExposureTime", "-XMP-exif:ISO",
+         "-XMP-exif:FocalLength", "-XMP-dc:Creator",
+         "-XMP-photoshop:all", "-XMP-iptcCore:all", str(sidecar)],
         input=CONFIG.read_text(), capture_output=True, text=True,
     )
     assert out.returncode in (0, 2), f"read failed: {out.stderr}"

@@ -133,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.3.0"
+PIPELINE_VERSION = "1.4.0"
 
 
 def _git_commit_short() -> str | None:
@@ -296,6 +296,21 @@ PHOTOSHOP_NS = "http://ns.adobe.com/photoshop/1.0/"
 # The IPTC Core XMP namespace - the standard home for the ISO country code
 # (XMP-iptcCore:CountryCode, the same tag exiftool's geolocation writes).
 IPTC_CORE_NS = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
+# The Dublin Core XMP namespace - the standard home for dc:description /
+# dc:subject keywords (the opt-in --dc-fields block) and dc:Creator (the
+# photographer, mirrored from the image's Artist/Creator so the sidecar carries
+# who shot the photo without a re-read of the original).
+DC_NS = "http://purl.org/dc/elements/1.1/"
+# The Adobe XMP namespaces for the mirrored shot metadata (v1.4.0):
+#   xmp   = the XMP core namespace — xmp:Rating (0-5 stars) and xmp:Label (the
+#           color label, e.g. "Red") that IMatch/Lightroom/digiKam also write;
+#   tiff  = XMP-tiff:Make / Model (the camera body);
+#   aux   = XMP-aux:Lens (the lens name).
+# These are the STANDARD tags the viewer reads from the sidecar (it never reads
+# the original for them), and the tags other XMP tools understand.
+XMP_NS = "http://ns.adobe.com/xap/1.0/"
+TIFF_NS = "http://ns.adobe.com/tiff/1.0/"
+AUX_NS = "http://ns.adobe.com/exif/1.0/aux/"
 
 # The controlled vocabulary value birdid writes for the confirmation status.
 # Not in the canonical HISPID/ABCD integer list, but the convention for exactly
@@ -888,7 +903,17 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
            "-GPSLatitudeRef", "-GPSLongitudeRef",
            "-GPSAltitude", "-GPSAltitudeRef",
            "-DateTimeOriginal", "-CreateDate",
-           "-OffsetTimeOriginal", "-GPSDateTime"] + [str(p) for p in paths]
+           "-OffsetTimeOriginal", "-GPSDateTime",
+           # The camera + photographer shot metadata (v1.4.0): Make/Model/
+           # LensModel/FNumber/ExposureTime/ISO/FocalLength from the image's
+           # EXIF, Artist from its EXIF/XMP, and the embedded xmp:Rating +
+           # xmp:Label — the values the sidecar mirror (fill-if-absent) carries
+           # so the viewer shows shot details + a rating without re-reading the
+           # photo. Bare EXIF tag names (no -G1): the JSON keys come back as
+           # "Make", "Rating", etc. for the EXIF and the embedded XMP alike.
+           "-Make", "-Model", "-LensModel", "-FNumber", "-ExposureTime",
+           "-ISO", "-FocalLength", "-Artist",
+           "-XMP-dc:Creator", "-XMP-xmp:Rating", "-XMP-xmp:Label"] + [str(p) for p in paths]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=300).stdout
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
@@ -913,8 +938,62 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
         meta_map[src] = {"lat": lat, "lon": lon, "alt": _gps_alt(d),
                          "datetime": dt,
                          "datetime_utc": capture_datetime_utc(
-                             dt, d.get("OffsetTimeOriginal"), d.get("GPSDateTime"))}
+                             dt, d.get("OffsetTimeOriginal"), d.get("GPSDateTime")),
+                         "rating": _xmp_rating(d.get("Rating")),
+                         "label": _clean_text(d.get("Label")),
+                         "camera": _camera_meta(d),
+                         "photographer": _photographer_meta(d)}
     return meta_map
+
+
+def _xmp_rating(v):
+    """The image's embedded xmp:Rating (0-5) as an int, or None when absent /
+    unparseable. The pipeline mirrors it into the sidecar fill-if-absent."""
+    if v is None:
+        return None
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return n if 0 <= n <= 5 else None
+
+
+def _clean_text(v):
+    """A trimmed non-empty string, else None (an XMP tag present-but-empty is
+    the same as absent for the fill-if-absent mirror)."""
+    s = str(v or "").strip()
+    return s or None
+
+
+def _camera_meta(d: dict) -> dict:
+    """The camera/lens/exposure block from the image's EXIF -> a dict of only
+    the values that are actually present ("" / missing / 0 are dropped). The
+    numeric exposure values survive as numbers under their lower-camel keys."""
+    camera: dict = {}
+    for key, out in (("Make", "make"), ("Model", "model"), ("LensModel", "lens")):
+        v = _clean_text(d.get(key))
+        if v:
+            camera[out] = v
+    for key, out in (("FNumber", "fnumber"), ("ExposureTime", "exposureTime"),
+                     ("ISO", "iso"), ("FocalLength", "focalLength")):
+        v = d.get(key)
+        if v is not None and str(v).strip() not in ("", "-", "0"):
+            try:
+                camera[out] = float(v)
+            except (TypeError, ValueError):
+                pass
+    return camera
+
+
+def _photographer_meta(d: dict) -> str | None:
+    """The photographer from the image's Artist / Creator metadata, or None.
+    Mirrors the confirmation flow's read_artist (same tag set, same strip of a
+    leading BOM / copyright glyph)."""
+    for tag in ("Artist", "Creator"):
+        v = d.get(tag)
+        if v and str(v).strip():
+            return str(v).strip().lstrip("\ufeff© \t")
+    return None
 
 
 def read_exif_batch(paths: list[Path], on_progress=None) -> dict[str, dict]:
@@ -3752,9 +3831,13 @@ def _xmp_tree(sidecar: Path):
     etree.register_namespace("bird", BIRD_NS)
     etree.register_namespace("dwc", DWC_NS)
     etree.register_namespace("mwg-rs", MWG_RS_NS)
+    etree.register_namespace("dc", DC_NS)
     etree.register_namespace("exif", EXIF_NS)
     etree.register_namespace("photoshop", PHOTOSHOP_NS)
     etree.register_namespace("iptcCore", IPTC_CORE_NS)
+    etree.register_namespace("xmp", XMP_NS)
+    etree.register_namespace("tiff", TIFF_NS)
+    etree.register_namespace("aux", AUX_NS)
     parser = etree.XMLParser(remove_blank_text=False, recover=True)
     if sidecar.exists():
         try:
@@ -3805,13 +3888,16 @@ def _nsmap():
     return {
         "x": "adobe:ns:meta/",
         "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
-        "dc": "http://purl.org/dc/elements/1.1/",
+        "dc": DC_NS,
         "bird": BIRD_NS,
         "dwc": DWC_NS,
         "mwg-rs": MWG_RS_NS,
         "exif": EXIF_NS,
         "photoshop": PHOTOSHOP_NS,
         "iptcCore": IPTC_CORE_NS,
+        "xmp": XMP_NS,
+        "tiff": TIFF_NS,
+        "aux": AUX_NS,
     }
 
 
@@ -3962,6 +4048,14 @@ _XMP_DESC_ORDER = [
     ("bird", "month"), ("bird", "datetime"), ("exif", "DateTimeOriginal"),
     ("exif", "GPSLatitude"), ("exif", "GPSLongitude"),
     ("exif", "GPSAltitude"), ("exif", "GPSAltitudeRef"),
+    # v1.4.0 shot metadata: the mirrored xmp:Rating / xmp:Label (fill-if-absent)
+    # and the camera/lens/exposure + photographer (managed on owned sidecars,
+    # fill-if-absent on foreign ones).
+    ("xmp", "Rating"), ("xmp", "Label"),
+    ("tiff", "Make"), ("tiff", "Model"), ("aux", "Lens"),
+    ("exif", "FNumber"), ("exif", "ExposureTime"),
+    ("exif", "ISOSpeedRatings"), ("exif", "FocalLength"),
+    ("dc", "Creator"),
     ("photoshop", "City"), ("photoshop", "State"), ("photoshop", "Country"),
     ("iptcCore", "CountryCode"), ("bird", "subregion"), ("bird", "hotspot"),
     ("bird", "hotspotLocId"), ("bird", "reasoning"),
@@ -4247,7 +4341,7 @@ _GPS_MANAGED_TAGS = frozenset({
 })
 
 
-def _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir):
+def _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir, foreign=False):
     """Manage the sidecar's GPS / reverse-geocoded / hotspot tags.
 
     Works on ``descs`` (every rdf:Description block — exiftool writes scatter
@@ -4263,35 +4357,141 @@ def _write_gps_fields(descs, desc, lat, lon, gps_src, alt, data_dir):
     place names as the standard XMP-photoshop City/State/Country +
     XMP-iptcCore:CountryCode (+ bird:subregion, which has no standard home);
     and the nearest eBird hotspot as bird:hotspot + bird:hotspotLocId when the
-    offline hotspot store has one within range."""
-    for d in descs:
-        for el in list(d):
-            if el.tag in _GPS_MANAGED_TAGS:
-                d.remove(el)
+    offline hotspot store has one within range.
+
+    ``foreign`` (v1.4.0) selects the SIDECAR-WINS policy for a FOREIGN sidecar
+    (one birdid did not create — e.g. written by IMatch): the stale drop is
+    skipped and every value is written only when the sidecar does not already
+    carry it (checked across ALL blocks, so no duplicate property is ever
+    introduced), so a coordinate / place name another tool set is never
+    overwritten. On a birdid OWNED sidecar the historical managed behavior
+    stands unchanged."""
+    if not foreign:
+        for d in descs:
+            for el in list(d):
+                if el.tag in _GPS_MANAGED_TAGS:
+                    d.remove(el)
     if lat is None or lon is None or gps_src not in _GPS_SOURCES:
         return
+
+    def put(tag, ns, value):
+        if foreign and any(d.find(f"{{{ns}}}{tag}") is not None for d in descs):
+            return
+        _set_text(desc, tag, ns, value)
+
     lat_s, lon_s = _gps_xmp_pair(lat, lon)
-    _set_text(desc, "GPSLatitude", EXIF_NS, lat_s)
-    _set_text(desc, "GPSLongitude", EXIF_NS, lon_s)
+    put("GPSLatitude", EXIF_NS, lat_s)
+    put("GPSLongitude", EXIF_NS, lon_s)
     alt_v, alt_ref_v = _altitude_xmp(alt)
     if alt_v is not None:
-        _set_text(desc, "GPSAltitude", EXIF_NS, alt_v)
-        _set_text(desc, "GPSAltitudeRef", EXIF_NS, alt_ref_v)
+        put("GPSAltitude", EXIF_NS, alt_v)
+        put("GPSAltitudeRef", EXIF_NS, alt_ref_v)
     geo = _reverse_geocode(lat, lon)
     if geo.get("City"):
-        _set_text(desc, "City", PHOTOSHOP_NS, geo["City"])
+        put("City", PHOTOSHOP_NS, geo["City"])
     if geo.get("Region"):
-        _set_text(desc, "State", PHOTOSHOP_NS, geo["Region"])
+        put("State", PHOTOSHOP_NS, geo["Region"])
     if geo.get("Country"):
-        _set_text(desc, "Country", PHOTOSHOP_NS, geo["Country"])
+        put("Country", PHOTOSHOP_NS, geo["Country"])
     if geo.get("CountryCode"):
-        _set_text(desc, "CountryCode", IPTC_CORE_NS, geo["CountryCode"])
+        put("CountryCode", IPTC_CORE_NS, geo["CountryCode"])
     if geo.get("Subregion"):
-        _set_text(desc, "subregion", BIRD_NS, geo["Subregion"])
+        put("subregion", BIRD_NS, geo["Subregion"])
     hs = _nearest_hotspot(lat, lon, data_dir)
     if hs:
-        _set_text(desc, "hotspot", BIRD_NS, hs[0])
-        _set_text(desc, "hotspotLocId", BIRD_NS, hs[1])
+        put("hotspot", BIRD_NS, hs[0])
+        put("hotspotLocId", BIRD_NS, hs[1])
+
+
+# Every tag the shot-metadata writer manages (v1.4.0): the camera / lens /
+# exposure block + the photographer. Shared by write_sidecar and upgrade_sidecars.
+_SHOT_MANAGED_TAGS = frozenset({
+    f"{{{TIFF_NS}}}Make", f"{{{TIFF_NS}}}Model", f"{{{AUX_NS}}}Lens",
+    f"{{{EXIF_NS}}}FNumber", f"{{{EXIF_NS}}}ExposureTime",
+    # ISOSpeedRatings (not "ISO"): the STANDARD XMP-exif element name for the
+    # ISO value — exiftool's `-XMP-exif:ISO` is the alias that reads/writes it.
+    f"{{{EXIF_NS}}}ISOSpeedRatings", f"{{{EXIF_NS}}}FocalLength",
+    f"{{{DC_NS}}}Creator",
+})
+
+
+def _write_rating_label(descs, desc, rating, label):
+    """Mirror the image's embedded xmp:Rating (0-5) + xmp:Label into the
+    sidecar, FILL-IF-ABSENT ALWAYS (owned and foreign sidecars alike): the
+    sidecar is the source of truth for these — the VIEWER writes them there
+    (and IMatch/Lightroom may have too), so a value already present must never
+    be clobbered by a re-run. A cleared rating (xmp:Rating=0, the standard
+    'unrated' state) and a cleared label are present values, so they are
+    respected. Only a sidecar that does not carry the tag AT ALL is filled, and
+    the absence check runs across every rdf:Description block so no duplicate
+    XMP property is ever introduced."""
+    if rating is not None and not any(
+            d.find(f"{{{XMP_NS}}}Rating") is not None for d in descs):
+        _set_text(desc, "Rating", XMP_NS, str(rating))
+    if label is not None and not any(
+            d.find(f"{{{XMP_NS}}}Label") is not None for d in descs):
+        _set_text(desc, "Label", XMP_NS, label)
+
+
+def _write_shot_fields(descs, desc, camera, photographer, foreign):
+    """Mirror the camera / lens / exposure block + photographer from the image
+    into the sidecar. On an OWNED sidecar (birdid created / manages it) the tags
+    are MANAGED like GPS: stale values are dropped from every rdf:Description
+    block and re-written from the image (the image's EXIF is the source for
+    camera / exposure / photographer). On a FOREIGN sidecar (another tool's) the
+    values are written FILL-IF-ABSENT so a camera / creator another tool set is
+    never overwritten (the sidecar-wins policy). ``camera`` is the dict from
+    ``_camera_meta``; ``photographer`` from ``_photographer_meta``."""
+    if not foreign:
+        for d in descs:
+            for el in list(d):
+                if el.tag in _SHOT_MANAGED_TAGS:
+                    d.remove(el)
+
+    def put(tag, ns, value):
+        if foreign and any(d.find(f"{{{ns}}}{tag}") is not None for d in descs):
+            return
+        _set_text(desc, tag, ns, value)
+
+    cam = camera or {}
+    for ns, tag, key in (
+            (TIFF_NS, "Make", "make"), (TIFF_NS, "Model", "model"),
+            (AUX_NS, "Lens", "lens"),
+            (EXIF_NS, "FNumber", "fnumber"),
+            (EXIF_NS, "ExposureTime", "exposureTime"),
+            (EXIF_NS, "ISOSpeedRatings", "iso"),
+            (EXIF_NS, "FocalLength", "focalLength")):
+        v = cam.get(key)
+        if v is not None and str(v).strip() not in ("", "-"):
+            put(tag, ns, v)
+    if photographer:
+        put("Creator", DC_NS, photographer)
+
+
+def _shot_backfill_needed(descs, rating, label, camera, photographer):
+    """True when the sidecar would GAIN a shot-metadata tag (the v1.4.0
+    ``--upgrade-sidecars`` backfill): a rating / label / camera / photographer
+    value readable off the photo that the sidecar does not carry AT ALL.
+    fill-if-absent semantics — an existing value (even a cleared rating=0 or an
+    empty label) is respected and never overwritten."""
+    def missing(ns, tag):
+        return not any(d.find(f"{{{ns}}}{tag}") is not None for d in descs)
+    if rating is not None and missing(XMP_NS, "Rating"):
+        return True
+    if label is not None and missing(XMP_NS, "Label"):
+        return True
+    if photographer is not None and missing(DC_NS, "Creator"):
+        return True
+    for ns, tag, key in (
+            (TIFF_NS, "Make", "make"), (TIFF_NS, "Model", "model"),
+            (AUX_NS, "Lens", "lens"),
+            (EXIF_NS, "FNumber", "fnumber"),
+            (EXIF_NS, "ExposureTime", "exposureTime"),
+            (EXIF_NS, "ISOSpeedRatings", "iso"),
+            (EXIF_NS, "FocalLength", "focalLength")):
+        if (camera or {}).get(key) is not None and missing(ns, tag):
+            return True
+    return False
 
 
 def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
@@ -4299,7 +4499,9 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
                   avibase_url: str = "", avibase_id: str = "", regions: list | None = None,
                   dt_utc: str | None = None, lat: float | None = None,
                   lon: float | None = None, gps_src: str | None = None,
-                  alt: float | None = None):
+                  alt: float | None = None, rating: int | None = None,
+                  label: str | None = None, camera: dict | None = None,
+                  photographer: str | None = None):
     """Create/merge an XMP sidecar at `sidecar`. Originals are never touched.
 
     ``regions`` (optional) is the per-bird list of a MULTI-BIRD capture: each
@@ -4325,7 +4527,16 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     Geolocation DB) and the nearest eBird hotspot (bird:hotspot /
     bird:hotspotLocId) when the offline store has one. A folder-mean
     approximation or no GPS never writes them, and a re-run that resolves to
-    one drops any stale values."""
+    one drops any stale values.
+
+    ``rating`` / ``label`` (optional, v1.4.0) are the image's embedded
+    xmp:Rating (0-5) / xmp:Label, mirrored into the sidecar FILL-IF-ABSENT on
+    owned AND foreign sidecars alike: the sidecar is the source of truth for
+    these (the viewer writes them there), so an existing value is never
+    overwritten. ``camera`` (the dict from ``_camera_meta``) and ``photographer``
+    are the shot metadata mirrored from the image's EXIF — MANAGED on owned
+    sidecars like GPS (stale values dropped + re-written), FILL-IF-ABSENT on
+    foreign ones so another tool's camera/creator is never clobbered."""
     from lxml import etree
     preexisted = sidecar.exists()
     root = _xmp_tree(sidecar)
@@ -4369,6 +4580,13 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
     # fields and never touches the foreign dc:* fields, so existing keywords and
     # captions are preserved instead of being clobbered.
     owned = (not preexisted) or bool(_find(root, "//bird:dcOwned")) or _dc_keywords_owned(root)
+    # The SIDECAR-WINS policy (v1.4.0): a FOREIGN sidecar (preexisting, no
+    # birdid marker — e.g. written by IMatch) is authoritative for the STANDARD
+    # mirrored tags: its exif/photoshop/iptcCore/xmp values are never
+    # overwritten, only filled when absent. A birdid OWNED sidecar keeps the
+    # historical managed behavior (birdid resolves and may refresh its own
+    # mirror tags; only the xmp:Rating/Label are fill-if-absent there too).
+    foreign = not owned
 
     # Normalise the bird namespace to a single stable prefix (`bird:`). lxml
     # keeps whatever prefix it parsed, so an old sidecar (or one a bare
@@ -4451,19 +4669,34 @@ def write_sidecar(sidecar: Path, result: dict, region: str, month: int,
         # or Z when derived from GPS) as the standard exif:DateTimeOriginal —
         # any tool can normalize it to UTC, so the photos never need a re-read
         # for the correct time. Managed here: a re-run that no longer resolves a
-        # definitive time drops the stale value rather than leaving a lie.
-        for d in descs:
-            for el in list(d):
-                if el.tag == f"{{{EXIF_NS}}}DateTimeOriginal":
-                    d.remove(el)
-        if dt_utc:
+        # definitive time drops the stale value rather than leaving a lie. On a
+        # FOREIGN sidecar the time is FILL-IF-ABSENT (a value another tool wrote
+        # is never overwritten, and no stale drop — the sidecar owns it).
+        if not foreign:
+            for d in descs:
+                for el in list(d):
+                    if el.tag == f"{{{EXIF_NS}}}DateTimeOriginal":
+                        d.remove(el)
+        if dt_utc and not foreign:
+            _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
+        elif dt_utc and not any(
+                d.find(f"{{{EXIF_NS}}}DateTimeOriginal") is not None for d in descs):
             _set_text(desc, "DateTimeOriginal", EXIF_NS, dt_utc)
 
         # The capture's resolved GPS position + its reverse-geocoded place names
         # and nearest eBird hotspot (managed the same way as DateTimeOriginal:
-        # real per-photo positions only, stale values dropped on a re-run).
+        # real per-photo positions only, stale values dropped on a re-run; on a
+        # foreign sidecar fill-if-absent per the sidecar-wins policy).
         _write_gps_fields(descs, desc, lat, lon, gps_src, alt,
-                          getattr(cfg, "data_dir", None))
+                          getattr(cfg, "data_dir", None), foreign=foreign)
+
+        # The viewer-visible shot metadata (v1.4.0): the image's embedded
+        # xmp:Rating / xmp:Label mirrored fill-if-absent (the sidecar is the
+        # source of truth — the viewer sets these), and the camera/lens/exposure
+        # + photographer mirrored from the image (managed on owned sidecars,
+        # fill-if-absent on foreign ones).
+        _write_rating_label(descs, desc, rating, label)
+        _write_shot_fields(descs, desc, camera, photographer, foreign)
 
         # A MULTI-BIRD capture (a --multi run produced `regions`, OR the
         # capture is flagged multi and this is a single-bird re-run) stores NO
@@ -4834,6 +5067,12 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             cur_lat = desc.find(f"{{{EXIF_NS}}}GPSLatitude")
             gps_changes = (gps_src in _GPS_SOURCES and lat_s is not None
                            and (cur_lat is None or (cur_lat.text or "") != lat_s))
+            # v1.4.0 shot-metadata backfill: would the sidecar gain a rating /
+            # label / camera / photographer it does not carry yet? fill-if-absent
+            # (an existing value, even a cleared one, is respected).
+            shot_changes = _shot_backfill_needed(
+                descs, meta.get("rating"), meta.get("label"),
+                meta.get("camera"), meta.get("photographer"))
             # Would the opt-in DarwinCore taxonomy repair change anything? Only
             # a present-but-different kingdom/phylum/class is corrected (a
             # missing dwc ladder is left as it is, and bird:confirmed is never
@@ -4847,7 +5086,7 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
                         _bird_tax_rank_el(tree, rank))
                     for rank, want in tax_fix.items())
             if not (_version_tuple(ver) < current or time_changes or gps_changes
-                    or tax_changes):
+                    or shot_changes or tax_changes):
                 _skip(sidecar, "already-current")
                 continue
             # Write: time, GPS/geolocation/hotspot, version.
@@ -4871,6 +5110,23 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             after = {el.tag: (el.text or "") for el in desc
                      if el.tag in _GPS_MANAGED_TAGS}
             if before != after:
+                changed = True
+            # v1.4.0 shot-metadata backfill: the rating/label/camera/photographer
+            # the sidecar does not carry yet (fill-if-absent — an existing value
+            # is respected, so this is additive-only on an upgrade pass). These
+            # upgrade sidecars are birdid-owned (they carry bird:* tags), so the
+            # managed form is used for camera/photographer exactly like a fresh
+            # run's.
+            shot_tags = _SHOT_MANAGED_TAGS | {
+                f"{{{XMP_NS}}}Rating", f"{{{XMP_NS}}}Label"}
+            shot_before = {el.tag: (el.text or "") for el in desc
+                           if el.tag in shot_tags}
+            _write_rating_label(descs, desc, meta.get("rating"), meta.get("label"))
+            _write_shot_fields(descs, desc, meta.get("camera"),
+                               meta.get("photographer"), False)
+            shot_after = {el.tag: (el.text or "") for el in desc
+                          if el.tag in shot_tags}
+            if shot_before != shot_after:
                 changed = True
             if ver != PIPELINE_VERSION:
                 _set_text(desc, "pipelineVersion", BIRD_NS, PIPELINE_VERSION)
@@ -7747,7 +8003,10 @@ def main():
                                       scientific=scientific, avibase_url=avibase_url,
                                       avibase_id=avibase_id, regions=regions,
                                       dt_utc=meta.get("datetime_utc"),
-                                      lat=lat, lon=lon, gps_src=gps_src, alt=alt)
+                                      lat=lat, lon=lon, gps_src=gps_src, alt=alt,
+                                      rating=meta.get("rating"), label=meta.get("label"),
+                                      camera=meta.get("camera"),
+                                      photographer=meta.get("photographer"))
                         sidecars_written += 1
                         manifest[str(sidecar)] = {
                             "files": [str(f) for f in cap_files],
