@@ -2503,16 +2503,55 @@ def _onnxruntime_importable() -> bool:
         return False
 
 
+# Native (ctypes) ONNX Runtime: the standalone libonnxruntime.so from the pinned
+# ONNX Runtime release, driven directly via ctypes (pipeline/onnx_native.py) —
+# NO Python-version coupling, so the automated detector works even on CPythons
+# where onnxruntime publishes no wheel (e.g. Python 3.15 on Fedora 45: upstream
+# has neither a cp315 wheel nor an sdist, so pip can never succeed there). The
+# tarball is unpacked to ~/.cache/birdid/onnx/<version>/ and `pip install
+# onnxruntime` remains the fallback on platforms without a native tarball.
+_NATIVE_ORT_VERSION = "1.32.0"
+_NATIVE_ORT_URL = ("https://github.com/microsoft/onnxruntime/releases/"
+                   f"download/v{_NATIVE_ORT_VERSION}/onnxruntime-linux-")
+# machine() -> (tarball arch tag, member path of the .so inside the tarball)
+_NATIVE_ORT_PLATFORMS = {
+    "x86_64": ("x64", "lib/libonnxruntime.so"),
+    "aarch64": ("aarch64", "lib/libonnxruntime.so"),
+}
+
+
+def _native_onnx_dir() -> Path:
+    """Per-user native ONNX Runtime cache dir (~/.cache/birdid/onnx/<ver>)."""
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".cache"
+    return base / "birdid" / "onnx" / _NATIVE_ORT_VERSION
+
+
+def _native_onnx_lib() -> Path | None:
+    """Path of the downloaded native libonnxruntime.so, or None when absent."""
+    lib = _native_onnx_dir() / "libonnxruntime.so"
+    return lib if lib.is_file() else None
+
+
+def _onnx_runtime_ready() -> bool:
+    """True when an ONNX Runtime usable by THIS interpreter is present: either
+    the `onnxruntime` pip package imports, or the pinned native
+    libonnxruntime.so is cached (ctypes-driven; works on ANY CPython). Pure
+    importlib/file probes — safe in --status, never raises."""
+    return _onnxruntime_importable() or _native_onnx_lib() is not None
+
+
 def _onnx_detector_ready() -> bool:
     """True when automated multi-bird box DETECTION is available: the ONNX
-    detector model file is downloaded AND onnxruntime is importable — exactly
-    the conditions make_detector() needs to use the ONNX path. A downloaded
-    model without the runtime does NOT count: without it there is no automated
-    box source, and --multi falls back to identifying only the user-drawn
-    boxes (flagged photos with neither are skipped)."""
+    detector model file is downloaded AND an ONNX Runtime usable by this
+    interpreter is present — the `onnxruntime` pip package OR the cached native
+    libonnxruntime.so. A downloaded model without a runtime does NOT count:
+    without it there is no automated box source, and --multi falls back to
+    identifying only the user-drawn boxes (flagged photos with neither are
+    skipped)."""
     return (_hub_cached_file(
         "onnx-community/rtdetr_r18vd", "onnx/model_int8.onnx")
-        and _onnxruntime_importable())
+        and _onnx_runtime_ready())
 
 
 def run_status(data_dir: Path, cache_dir: Path, checklists_dir: Path):
@@ -2526,8 +2565,10 @@ def run_status(data_dir: Path, cache_dir: Path, checklists_dir: Path):
     HF-cache model probes. `backends.bio_clip` is the "the AI backends are
     ready to classify" signal the viewer uses to gate the multi-bird UI, and
     `backends.onnx_detector` is the "automated multi-bird box detection is
-    available" signal — TRUE only when the ONNX model file is downloaded AND
-    onnxruntime is importable. It does NOT gate the --multi run option (that
+    available" signal — TRUE only when the ONNX model file is downloaded AND a
+    usable ONNX Runtime is present (the `onnxruntime` pip package OR the native
+    libonnxruntime.so cached by --download-detector; `backends.onnx_native_lib`
+    reports which). It does NOT gate the --multi run option (that
     works without it, on user-drawn boxes); it only says whether --multi can
     AUTO-detect bird boxes."""
     import importlib.util
@@ -2566,6 +2607,7 @@ def run_status(data_dir: Path, cache_dir: Path, checklists_dir: Path):
         "fushanbobfan/bioclip2-vitl14-image-onnx",
         "bioclip2_vitl14_image_int8.onnx") or _DEFAULT_ONNX_ENCODER.is_file()
     onnx_detector = _onnx_detector_ready()
+    onnx_native_lib = _native_onnx_lib() is not None
     tol = (_hub_cache_root() / "datasets--imageomics--TreeOfLife-200M").is_dir()
 
     doc = {
@@ -2592,6 +2634,7 @@ def run_status(data_dir: Path, cache_dir: Path, checklists_dir: Path):
             "bio_clip": bio_clip,
             "onnx_encoder": onnx_encoder,
             "onnx_detector": onnx_detector,
+            "onnx_native_lib": onnx_native_lib,
             "tol": tol,
         },
         "countries": sorted(
@@ -3672,10 +3715,11 @@ def _classify_boxes(classifier: Classifier, primary: Path, boxes: list[dict],
 # detector proposes better bird regions; the classifier still identifies each
 # crop, so the model only needs the 'bird' class. Download it once with
 # `birdid --download-detector` (a SEPARATE download from --initialize, so a
-# BioCLIP-only user never gets an unexpected model). It needs onnxruntime at
-# run time, so the download command ALSO auto-installs it (pip install, into
-# the same interpreter — see _ensure_onnxruntime below) instead of leaving a
-# half-working model behind. Without the model or onnxruntime there is NO
+# BioCLIP-only user never gets an unexpected model). It needs an ONNX Runtime at
+# run time, so the download command ALSO fetches one (native libonnxruntime.so
+# driven via ctypes — works on ANY Python — with a pip install into the same
+# interpreter as the fallback; see _ensure_onnxruntime below) instead of leaving
+# a half-working model behind. Without the model or a runtime there is NO
 # automated box source: --multi classifies only the user-drawn boxes (flagged
 # photos with neither are skipped), unless --no-detector-model opts back into
 # the zero-shot scan. backends.onnx_detector reports whether the automated
@@ -3724,20 +3768,77 @@ def _print_onnxruntime_install_hint() -> None:
         print("  Run it yourself:  pip install onnxruntime")
 
 
-def _ensure_onnxruntime() -> bool:
-    """Make sure `onnxruntime` is importable by the interpreter running birdid.
+def _try_download_native_onnx() -> bool:
+    """Download the pinned native libonnxruntime.so (the ctypes-driven runtime)
+    for THIS platform into the per-user cache (~/.cache/birdid/onnx/<ver>/).
 
-    Already importable -> True (no-op, the common case once installed). When
-    missing, run ``sys.executable -m pip install onnxruntime`` so the package
-    lands in the SAME venv/interpreter that will execute the detector — never
-    a bare ``pip``, which could target the wrong environment. pip's own output
-    is streamed to our stdout/stderr so the viewer's manage console shows the
-    progress live. Returns whether onnxruntime imports afterwards; NEVER
-    raises — a failed pip run leaves the downloaded model in place and just
-    prints a manual-install hint (without the runtime there is no automated
-    box detection, so --multi stays limited to user-drawn boxes)."""
-    if _onnxruntime_importable():
-        print("  onnxruntime: already installed (no pip run needed).")
+    ONNX Runtime publishes a standalone release tarball for linux x86_64 and
+    aarch64 only; elsewhere returns False so the caller falls back to pip.
+    NEVER raises — any failure (unsupported arch, network, bad tarball) prints
+    a warning and returns False (the pip path is then attempted)."""
+    import platform
+    import shutil
+    import tarfile
+    import urllib.request
+
+    spec = _NATIVE_ORT_PLATFORMS.get(platform.machine())
+    if spec is None:
+        return False
+    arch_tag, member = spec
+    url = f"{_NATIVE_ORT_URL}{arch_tag}-{_NATIVE_ORT_VERSION}.tgz"
+    dest = _native_onnx_dir()
+    tmp = Path(tempfile.mkdtemp(prefix="birdid-ort-"))
+    try:
+        tgz = tmp / "ort.tgz"
+        with urllib.request.urlopen(url, timeout=120) as r, \
+                open(tgz, "wb") as f:
+            shutil.copyfileobj(r, f)
+        with tarfile.open(tgz, "r:gz") as t:
+            try:
+                t.extractall(tmp, filter="data")   # py3.12+ tar safety
+            except TypeError:
+                t.extractall(tmp)                  # py3.10/3.11
+        src = (tmp / f"onnxruntime-linux-{arch_tag}-{_NATIVE_ORT_VERSION}"
+               / member)
+        if not src.is_file():
+            raise RuntimeError(f"'{member}' not found in {url}")
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest / "libonnxruntime.so")
+        return True
+    except Exception as e:      # noqa: BLE001 - fall back to pip, never raise
+        print(f"  WARNING: could not download the native ONNX Runtime: {e}")
+        return False
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _ensure_onnxruntime() -> bool:
+    """Make sure an ONNX Runtime is usable by the interpreter running birdid.
+
+    Either runtime is equally usable by the detector: the `onnxruntime` pip
+    package, or the pinned native libonnxruntime.so driven via ctypes (which
+    has NO Python-version coupling — it works even on interpreters where
+    onnxruntime ships no wheel, e.g. Python 3.15 on Fedora 45).
+
+    Order of preference: (1) already-importable package OR cached native lib ->
+    no-op True; (2) download the native lib (linux x86_64/aarch64); (3) fall
+    back to ``sys.executable -m pip install onnxruntime`` so a pip install
+    lands in the SAME venv/interpreter that will execute the detector — never a
+    bare ``pip``, which could target the wrong environment. pip's own output is
+    streamed to our stdout/stderr so the viewer's manage console shows the
+    progress live. Returns whether a runtime is usable afterwards; NEVER raises
+    — a failed download/install leaves the downloaded model in place and just
+    prints a manual-install hint (without a runtime there is no automated box
+    detection, so --multi stays limited to user-drawn boxes)."""
+    if _onnx_runtime_ready():
+        if _onnxruntime_importable():
+            print("  onnxruntime: already installed (no download needed).")
+        else:
+            print("  ONNX Runtime: native libonnxruntime.so already cached.")
+        return True
+    if _try_download_native_onnx():
+        print("  ONNX Runtime: native libonnxruntime.so downloaded - the "
+              "automated detector works on ANY Python here (no pip needed).")
         return True
     print("  onnxruntime: not installed - running  "
           "pip install onnxruntime ...")
@@ -3790,12 +3891,11 @@ def run_download_detector() -> Path:
     if _ensure_onnxruntime():
         print("  ONNX detector ready: --multi now auto-detects bird boxes.")
     else:
-        print("  Model downloaded, but onnxruntime is NOT installed - "
+        print("  Model downloaded, but no ONNX Runtime could be installed - "
               "automated")
         if _onnxruntime_wheel_gap_hint():
             print("  multi-bird detection stays OFF (only user-drawn boxes) "
-                  "until onnxruntime ships a wheel for your Python or you run "
-                  "under Python 3.11-3.14 (see the hint above).")
+                  "until a runtime is available (see the hint above).")
         else:
             print("  multi-bird detection stays OFF (only user-drawn boxes) "
                   "until you run:  pip install onnxruntime")
@@ -3820,15 +3920,15 @@ def _detector_onnx_path() -> Path | None:
 
 class OnnxDetector(Detector):
     """Region proposal via a dedicated ONNX object detector (RT-DETR R18VD,
-    COCO-trained, int8) through onnxruntime.
+    COCO-trained, int8) through an ONNX Runtime session.
 
     Only proposes BIRD regions (COCO class 14) - the classifier still
-    identifies the species per crop. Needs the model file AND onnxruntime;
-    ``birdid --download-detector`` fetches the model and auto-installs the
-    runtime (``pip install onnxruntime`` into the same interpreter). If either
-    is missing or the session fails, make_detector returns None (no automated
-    proposal) and --multi classifies only the user-drawn boxes, so a run never
-    breaks.
+    identifies the species per crop. Needs the model file AND a runtime;
+    ``birdid --download-detector`` fetches the model and the runtime (native
+    libonnxruntime.so via ctypes first — works on ANY Python — with the
+    ``onnxruntime`` pip package as fallback). If either is missing or the
+    session fails, make_detector returns None (no automated proposal) and
+    --multi classifies only the user-drawn boxes, so a run never breaks.
 
     Pre/post-processing mirrors the model's RTDetrImageProcessor exactly:
     input is RGB resized to 640x640 (bilinear) and scaled to [0,1]
@@ -3843,9 +3943,7 @@ class OnnxDetector(Detector):
 
     def __init__(self, args, classifier=None, onnx_path: Path | None = None):
         super().__init__(args, classifier)
-        import onnxruntime  # type: ignore  (optional; make_detector falls back)
-        self._session = onnxruntime.InferenceSession(
-            str(onnx_path), providers=["CPUExecutionProvider"])
+        self._session, self._backend = _onnx_session(onnx_path)
         self._min_score = float(getattr(args, "multi_min_confidence", 0.55))
 
     def detect(self, image: Path) -> list[dict]:
@@ -3882,6 +3980,24 @@ class OnnxDetector(Detector):
         return _nms(cand, iou_threshold=0.5)[:8]
 
 
+def _onnx_session(onnx_path):
+    """Create an ONNX Runtime session over the detector model, native-first.
+
+    Returns (session, backend_label). Prefers the cached native
+    libonnxruntime.so driven via ctypes (onnx_native.NativeRuntime — works on
+    ANY CPython); falls back to the `onnxruntime` pip package. Both expose the
+    same ``run(output_names, feeds)`` contract, so OnnxDetector is backend
+    agnostic. Raises when neither runtime is usable (make_detector catches it
+    and degrades to user-drawn boxes only)."""
+    from onnx_native import NativeRuntime
+    lib = _native_onnx_lib()
+    if lib is not None:
+        return NativeRuntime(lib).create_session(onnx_path), "native"
+    import onnxruntime  # type: ignore  (optional; make_detector falls back)
+    return (onnxruntime.InferenceSession(
+        str(onnx_path), providers=["CPUExecutionProvider"]), "onnxruntime")
+
+
 def make_detector(args, classifier=None) -> Detector | None:
     """The region-proposal backend for --multi / flagged captures.
 
@@ -3911,7 +4027,8 @@ def make_detector(args, classifier=None) -> Detector | None:
         return None
     try:
         detector = OnnxDetector(args, classifier, onnx_path=onnx_path)
-        detector.note = f"dedicated ONNX detector ({onnx_path.name})"
+        detector.note = (f"dedicated ONNX detector ({onnx_path.name}, "
+                         f"{detector._backend} runtime)")
         return detector
     except Exception as e:      # noqa: BLE001 - never break a run
         # A session failure means no automated proposal this run; the --multi

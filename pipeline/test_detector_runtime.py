@@ -62,25 +62,56 @@ def run():
           isinstance(got, bool) and got == real,
           f"got={got} real={real}")
 
-    # --- 2) _onnx_detector_ready: model AND runtime, never raises ---
+    # --- 2) _onnx_detector_ready: model AND (runtime), never raises ---
+    # (the runtime is "onnxruntime pip package OR native lib"; both are
+    # pinned as absent here so only the mocked inputs decide)
     with mock.patch.object(birdid, "_hub_cached_file", return_value=True), \
-         mock.patch.object(birdid, "_onnxruntime_importable", return_value=True):
-        check("detector ready when model + runtime present",
+         mock.patch.object(birdid, "_onnxruntime_importable", return_value=True), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None):
+        check("detector ready when model + pip runtime present",
               birdid._onnx_detector_ready() is True)
     with mock.patch.object(birdid, "_hub_cached_file", return_value=False), \
-         mock.patch.object(birdid, "_onnxruntime_importable", return_value=True):
+         mock.patch.object(birdid, "_onnxruntime_importable", return_value=True), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None):
         check("detector NOT ready when model missing",
               birdid._onnx_detector_ready() is False)
     with mock.patch.object(birdid, "_hub_cached_file", return_value=True), \
-         mock.patch.object(birdid, "_onnxruntime_importable", return_value=False):
+         mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None):
         check("detector NOT ready when runtime missing (model alone is not enough)",
               birdid._onnx_detector_ready() is False)
+    with mock.patch.object(birdid, "_hub_cached_file", return_value=True), \
+         mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib",
+                           return_value=Path("/x/libonnxruntime.so")):
+        check("detector ready via the NATIVE lib (no pip package needed)",
+              birdid._onnx_detector_ready() is True)
 
-    # --- 3) _ensure_onnxruntime: no-op when already importable ---
+    # --- 3) _ensure_onnxruntime: no-op when a runtime is already usable ---
     with mock.patch.object(birdid, "_onnxruntime_importable", return_value=True), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None), \
          mock.patch("subprocess.run") as fake_run:
         ok = birdid._ensure_onnxruntime()
         check("already importable -> True and NO pip run",
+              ok is True and not fake_run.called)
+
+    # native lib already cached -> True, NO pip run, NO network
+    with mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib",
+                           return_value=Path("/x/libonnxruntime.so")), \
+         mock.patch("subprocess.run") as fake_run:
+        ok = birdid._ensure_onnxruntime()
+        check("native lib cached -> True and NO pip run",
+              ok is True and not fake_run.called)
+
+    # native lib NOT cached -> tries the native download first, then pip
+    with mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None), \
+         mock.patch.object(birdid, "_try_download_native_onnx",
+                           return_value=True), \
+         mock.patch("subprocess.run") as fake_run:
+        ok = birdid._ensure_onnxruntime()
+        check("native download succeeds -> True and NO pip run",
               ok is True and not fake_run.called)
 
     # --- missing runtime -> runs pip via sys.executable (same interpreter) ---
@@ -97,6 +128,9 @@ def run():
         return mock.Mock(returncode=0)
 
     with mock.patch.object(birdid, "_onnxruntime_importable", side_effect=flip), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None), \
+         mock.patch.object(birdid, "_try_download_native_onnx",
+                           return_value=False), \
          mock.patch("subprocess.run", side_effect=fake_run):
         ok = birdid._ensure_onnxruntime()
         check("missing runtime -> pip run then True", ok is True, f"ok={ok}")
@@ -111,6 +145,9 @@ def run():
 
     # --- pip exits non-zero -> False, no raise ---
     with mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None), \
+         mock.patch.object(birdid, "_try_download_native_onnx",
+                           return_value=False), \
          mock.patch("subprocess.run",
                     return_value=mock.Mock(returncode=1)):
         ok = birdid._ensure_onnxruntime()
@@ -118,6 +155,9 @@ def run():
 
     # --- subprocess itself raises -> False, no raise ---
     with mock.patch.object(birdid, "_onnxruntime_importable", return_value=False), \
+         mock.patch.object(birdid, "_native_onnx_lib", return_value=None), \
+         mock.patch.object(birdid, "_try_download_native_onnx",
+                           return_value=False), \
          mock.patch("subprocess.run", side_effect=OSError("no pip")):
         ok = birdid._ensure_onnxruntime()
         check("subprocess error -> False, no raise", ok is False)
