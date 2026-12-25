@@ -3688,6 +3688,42 @@ _DETECTOR_REPO = "onnx-community/rtdetr_r18vd"
 _DETECTOR_FILE = "onnx/model_int8.onnx"
 
 
+def _onnxruntime_wheel_gap_hint() -> str | None:
+    """A targeted hint when the running CPython can never install onnxruntime
+    from a wheel. onnxruntime publishes prebuilt wheels for CPython 3.11-3.14
+    ONLY and no sdist (no source build), so on a newer (or older) interpreter
+    pip reports 'No matching distribution found' / 'from versions: none' no
+    matter what is tried. Returns a hint string, or None when the interpreter
+    is inside the wheel range (the failure is then something else — network,
+    platform, ... — and the generic manual-install hint applies)."""
+    v = sys.version_info
+    if (3, 11) <= (v.major, v.minor) <= (3, 14):
+        return None
+    return (
+        f"onnxruntime has no wheel for Python {v.major}.{v.minor} yet (it "
+        f"ships prebuilt wheels for CPython 3.11-3.14 only, and no source "
+        f"build), so 'pip install onnxruntime' cannot succeed in this "
+        f"interpreter. Either:\n"
+        f"  - run birdid under a Python 3.11-3.14 venv (e.g. on Fedora 45: "
+        f"'sudo dnf install python3.14', then recreate the venv with "
+        f"python3.14), or\n"
+        f"  - keep automated multi-bird detection WITHOUT onnxruntime by "
+        f"adding --no-detector-model (the weaker built-in zero-shot BioCLIP "
+        f"detector).")
+
+
+def _print_onnxruntime_install_hint() -> None:
+    """One actionable hint after a failed onnxruntime install: the wheel-gap
+    explanation on too-new Pythons when that is the cause, else the generic
+    pip line. (The generic line is useless when NO wheel exists, so the gap
+    message must win on those interpreters.)"""
+    hint = _onnxruntime_wheel_gap_hint()
+    if hint:
+        print("  " + hint.replace("\n", "\n  "))
+    else:
+        print("  Run it yourself:  pip install onnxruntime")
+
+
 def _ensure_onnxruntime() -> bool:
     """Make sure `onnxruntime` is importable by the interpreter running birdid.
 
@@ -3718,7 +3754,7 @@ def _ensure_onnxruntime() -> bool:
     if proc.returncode != 0:
         print(f"  WARNING: 'pip install onnxruntime' exited with code "
               f"{proc.returncode}.")
-        print("  Run it yourself:  pip install onnxruntime")
+        _print_onnxruntime_install_hint()
         return False
     if _onnxruntime_importable():
         print("  onnxruntime: installed successfully.")
@@ -3756,9 +3792,13 @@ def run_download_detector() -> Path:
     else:
         print("  Model downloaded, but onnxruntime is NOT installed - "
               "automated")
-        print("  multi-bird detection stays OFF (only user-drawn boxes) "
-              "until you run:")
-        print("  pip install onnxruntime")
+        if _onnxruntime_wheel_gap_hint():
+            print("  multi-bird detection stays OFF (only user-drawn boxes) "
+                  "until onnxruntime ships a wheel for your Python or you run "
+                  "under Python 3.11-3.14 (see the hint above).")
+        else:
+            print("  multi-bird detection stays OFF (only user-drawn boxes) "
+                  "until you run:  pip install onnxruntime")
 
 
 def _detector_onnx_path() -> Path | None:
