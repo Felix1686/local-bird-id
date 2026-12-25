@@ -133,7 +133,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.5.0"
+PIPELINE_VERSION = "1.5.1"
 
 
 def _git_commit_short() -> str | None:
@@ -3705,6 +3705,34 @@ def _classify_boxes(classifier: Classifier, primary: Path, boxes: list[dict],
             "reasoning": r.get("reasoning", ""),
         })
     return regions
+
+
+def _multi_region_source(force: bool, stored_boxes: list[dict],
+                         detector_available: bool) -> str:
+    """Decide how --multi derives regions for ONE capture.
+
+    Returns 'stored' (classify the stored region list — NEVER re-run the
+    detector), 'detect' (run the detector / ONNX scan), or 'skip' (there is
+    nothing to identify).
+
+    The stored list is authoritative whenever it contains a user-drawn/edited
+    (``manual``) or user-confirmed (``confirmed``) box — the user is defining
+    which birds to identify, so the model must not re-propose regions, even
+    under --force. WITHOUT --force, ANY stored list is existing birdid info and
+    is reused, never re-scanned: only a capture with NO stored regions gets a
+    fresh detection (the user's "rescan only the ones without existing birdid
+    info"). --force over an old model-only box list re-runs the detector (a
+    fresh identification run), falling back to the stored list when no detector
+    is available."""
+    manual = any(b.get("manual") for b in stored_boxes)
+    confirmed = any(b.get("confirmed") for b in stored_boxes)
+    if manual or confirmed:
+        return "stored"
+    if stored_boxes and (not force or not detector_available):
+        return "stored"
+    if detector_available:
+        return "detect"
+    return "skip"
 
 
 # --------------------------------------------------------------------------
@@ -8376,25 +8404,23 @@ def main():
                                 and sidecar_multi(sidecar))
                     regions = None
                     if is_multi:
-                        # A stored box list with ANY user-drawn/edited OR
-                        # user-confirmed box is the authoritative region set:
+                        # A stored box list is the authoritative region set:
                         # the viewer keeps model detections non-manual when the
                         # user only ADDS a box, so manual + model boxes can
                         # coexist, and a confirmed region must never be
-                        # re-derived. Classify the WHOLE stored list (skipping
-                        # the detector) - the user is defining which birds to
-                        # identify, so the model must not re-propose regions.
-                        # Each box's manual flag is carried through, and a
-                        # CONFIRMED region is passed through untouched (see
-                        # _classify_boxes), so only the unconfirmed regions get
-                        # re-classified. This holds with OR without the ONNX
-                        # detector: user boxes are the user's own selection.
+                        # re-derived. WITHOUT --force, ANY stored list is
+                        # existing birdid info and is reused — the detector
+                        # only scans a capture with NO stored regions (see
+                        # _multi_region_source). Each box's manual flag is
+                        # carried through, and a CONFIRMED region is passed
+                        # through untouched (see _classify_boxes), so only the
+                        # unconfirmed regions get re-classified. This holds
+                        # with OR without the ONNX detector: stored boxes are
+                        # the user's own selection.
                         stored_boxes = _read_regions(sidecar)
-                        manual_boxes = [b for b in stored_boxes
-                                        if b.get("manual")]
-                        confirmed_boxes = [b for b in stored_boxes
-                                           if b.get("confirmed")]
-                        if manual_boxes or confirmed_boxes:
+                        src = _multi_region_source(
+                            args.force, stored_boxes, detector is not None)
+                        if src == "stored":
                             tui.set(
                                 stage="detect",
                                 message=(f"classifying {len(stored_boxes)} "
@@ -8408,11 +8434,12 @@ def main():
                                     + ", ".join(
                                         f"{r['topSpecies']} {r['topConfidence']*100:.0f}%"
                                         for r in regions))
-                        elif detector is not None:
-                            # No user boxes but an automated detector (the ONNX
-                            # one, or the --no-detector-model opt-in): propose
-                            # regions automatically. Detection only runs when
-                            # the sidecar has no stored manual/confirmed boxes.
+                        elif src == "detect":
+                            # A fresh detection: the sidecar has NO stored
+                            # regions at all (no existing birdid info), or
+                            # --force re-runs the detector over an old
+                            # model-only box list. Manual/confirmed boxes never
+                            # reach here (see _multi_region_source).
                             tui.set(stage="detect",
                                     message=f"multi-bird scan: {primary.name}")
                             regions = _detect_and_classify(
@@ -8429,7 +8456,7 @@ def main():
                                     f"detector threshold (flag kept; adjust "
                                     f"--multi-min-confidence or check the photo)")
                         else:
-                            # No automated detector AND no user-drawn boxes:
+                            # No automated detector AND no stored regions:
                             # there is nothing to identify, and the ONNX model
                             # is the only automated box source, so this capture
                             # is SKIPPED. The flag is kept, so it is picked up
@@ -8437,7 +8464,7 @@ def main():
                             # detector is installed.
                             multi_skipped_n += 1
                             tui.plain_line(
-                                f"  {cap.base}: flagged multi but has no manual "
+                                f"  {cap.base}: flagged multi but has no stored "
                                 f"boxes and no ONNX detector - skipped (draw "
                                 f"boxes in the viewer, or run 'birdid "
                                 f"--download-detector' for automated "

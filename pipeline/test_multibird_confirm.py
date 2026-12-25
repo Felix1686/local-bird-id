@@ -425,6 +425,36 @@ def run():
         check("flagged capture reads as done (no infinite re-run)",
               birdid.sidecar_status(fs) == "done")
 
+        print("\n== M3: --multi region source: stored boxes are reused, "
+              "never re-scanned without --force ==")
+        def src(force, boxes, det=True):
+            return birdid._multi_region_source(force, boxes, det)
+        manual_box = {"x": 0.1, "y": 0.1, "w": 0.3, "h": 0.3, "manual": True}
+        model_box = {"x": 0.2, "y": 0.2, "w": 0.3, "h": 0.3, "manual": False,
+                     "topSpecies": "House Sparrow", "topConfidence": 0.8}
+        confirmed_box = dict(model_box, confirmed="true", topSpecies="Robin")
+        check("user-drawn box -> 'stored' (no force)",
+              src(False, [manual_box]) == "stored")
+        check("user-drawn box -> 'stored' EVEN under --force (user's selection wins)",
+              src(True, [manual_box]) == "stored")
+        check("user-confirmed box -> 'stored'",
+              src(False, [confirmed_box]) == "stored")
+        check("existing model boxes WITHOUT --force -> 'stored' (existing "
+              "birdid info is reused, NOT re-scanned)",
+              src(False, [model_box, model_box]) == "stored")
+        check("existing model boxes WITH --force + detector -> 'detect' "
+              "(fresh identification run)",
+              src(True, [model_box]) == "detect")
+        check("existing model boxes WITH --force but NO detector -> 'stored' "
+              "(reuse the stored list as the fallback)",
+              src(True, [model_box], det=False) == "stored")
+        check("NO stored boxes + detector -> 'detect' (fresh scan)",
+              src(False, []) == "detect")
+        check("NO stored boxes + no detector -> 'skip'",
+              src(False, [], det=False) == "skip")
+        check("mixed model + manual boxes -> 'stored'",
+              src(False, [model_box, manual_box]) == "stored")
+
         print("\n== D1: consolidate duplicate mixed-case sidecars (the 'done + "
               "no entries' bug) ==")
         dup_root = root / "dup"
