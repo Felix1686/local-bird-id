@@ -336,6 +336,79 @@ def run():
               birdid.run_confirm(root, "birds_branch", None, True,
                                  manifest, {})[1] == 1)
 
+        print("\n== R8: EXIFTOOL-scattered multi-block sidecar un-confirms fully ==")
+        # The REAL-world layout the viewer produces: exiftool splits a sidecar
+        # across SEVERAL top-level rdf:Description blocks (an Iptc4xmpCore
+        # block, a BIRD block, a dwc block, ...), so the capture-level
+        # bird:confirmed flag + the dwc mirror live in NON-FIRST blocks — never
+        # in descs[0]. A whole-capture --unconfirm used to clear only the first
+        # block (descs[0]), leaving the real flag behind: exiftool (the
+        # viewer's reader) still saw XMP-bird:Confirmed, so the capture stayed
+        # frozen/confirmed and --multi kept skipping it (the reported bug).
+        # Recreate that exact shape: an Iptc4xmpCore first block, a BIRD block
+        # carrying confirmed, and a separate dwc block — 3 rdf:Description
+        # blocks under one rdf:RDF, plus two stored regions.
+        r8 = root / "r8"
+        r8.mkdir()
+        sb = r8 / "5M4_0164.xmp"
+        # Build the scattered document by hand, mirroring exiftool's layout.
+        from lxml import etree
+        X = "adobe:ns:meta/"
+        R = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        ns = birdid._nsmap()
+        meta = etree.Element(f"{{{X}}}xmpmeta",
+                             nsmap={"x": X, "rdf": R, "iptcCore": ns["iptcCore"],
+                                    "bird": ns["bird"], "dwc": ns["dwc"]})
+        rdfroot = etree.SubElement(meta, f"{{{R}}}RDF")
+        b0 = etree.SubElement(rdfroot, f"{{{R}}}Description")
+        b0.set(f"{{{R}}}about", "")
+        etree.SubElement(b0, "{%s}CountryCode" % ns["iptcCore"]).text = "SG"
+        b1 = etree.SubElement(rdfroot, f"{{{R}}}Description")
+        b1.set(f"{{{R}}}about", "")
+        etree.SubElement(b1, "{%s}multiBird" % ns["bird"]).text = "true"
+        etree.SubElement(b1, "{%s}birdCount" % ns["bird"]).text = "2"
+        etree.SubElement(b1, "{%s}confirmed" % ns["bird"]).text = "White-bellied Sea-Eagle"
+        etree.SubElement(b1, "{%s}status" % ns["bird"]).text = "done"
+        rg = etree.SubElement(b1, "{%s}regions" % ns["bird"])
+        seq = etree.SubElement(rg, f"{{{R}}}Seq")
+        for box in multi_regions():
+            li = etree.SubElement(seq, f"{{{R}}}li")
+            sd = etree.SubElement(li, f"{{{R}}}Description")
+            etree.SubElement(sd, "{%s}x" % ns["bird"]).text = f"{box['x']:.4f}"
+            etree.SubElement(sd, "{%s}y" % ns["bird"]).text = f"{box['y']:.4f}"
+            etree.SubElement(sd, "{%s}w" % ns["bird"]).text = f"{box['w']:.4f}"
+            etree.SubElement(sd, "{%s}h" % ns["bird"]).text = f"{box['h']:.4f}"
+            etree.SubElement(sd, "{%s}manual" % ns["bird"]).text = "true" if box.get("manual") else "false"
+        b2 = etree.SubElement(rdfroot, f"{{{R}}}Description")
+        b2.set(f"{{{R}}}about", "")
+        ident = etree.SubElement(b2, "{%s}Identification" % ns["dwc"])
+        etree.SubElement(ident, "{%s}identificationVerificationStatus" % ns["dwc"]).text = (
+            birdid.DWC_CONFIRM_STATUS)
+        birdid._write_xmp(sb, meta)
+        root8 = birdid._xmp_tree(sb)
+        check("real layout: bird:confirmed is NOT in the first rdf:Description",
+              not any(c.tag == f"{{{birdid._nsmap()['bird']}}}confirmed"
+                      for c in birdid._find(root8, "//rdf:RDF/rdf:Description")[0]),
+              "confirmed must live in a later block")
+        check("pipeline READER sees the later-block confirmed + frozen",
+              birdid.sidecar_confirmed(sb) == "White-bellied Sea-Eagle"
+              and birdid.sidecar_frozen(sb))
+        t8, s8, _ = birdid.run_confirm(r8, "5M4_0164", None, True, manifest, {})
+        check("whole-capture unconfirm touched the scattered sidecar",
+              t8 == 1 and s8 == 0, f"touched={t8} skipped={s8}")
+        check("flag removed from the later block, capture un-frozen",
+              birdid.sidecar_confirmed(sb) is None
+              and not birdid.sidecar_frozen(sb))
+        root8b = birdid._xmp_tree(sb)
+        check("no bird:confirmed element remains in ANY top-level block",
+              not birdid._find(root8b, "//bird:confirmed"),
+              [c.text for c in birdid._find(root8b, "//bird:confirmed")])
+        check("dwc mirror removed too",
+              dwc_verified(sb) == {"scientificName": "", "verbatim": "",
+                                   "status": ""}, str(dwc_verified(sb)))
+        check("region RECORDS survive the scattered un-confirm",
+              len(birdid._read_regions(sb)) == 2 and birdid.sidecar_multi(sb))
+
         print("\n== T1: whole-capture confirm on a multi-bird capture ==")
         # Un-fix the regions again (drop confirmations) to test whole-capture.
         birdid.run_region_confirm(root, "birds_branch", None, True, 0, manifest, TAX)

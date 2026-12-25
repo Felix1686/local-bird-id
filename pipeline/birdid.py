@@ -4165,6 +4165,33 @@ def _find(root, xpath):
     return root.xpath(xpath, namespaces=_nsmap())
 
 
+def _top_descs(root):
+    """The TOP-LEVEL ``rdf:Description`` blocks of a parsed sidecar — the
+    direct children of ``rdf:RDF``. ExifTool scatters a sidecar's namespaces
+    over SEVERAL such blocks (an Iptc4xmpCore block, a bird block, a dwc block,
+    ...), so a capture-level field can live in ANY of them, never just the
+    first. NESTED ``rdf:Description`` blocks (a per-region struct inside
+    ``bird:regions``, written by the pipeline's ``_set_regions``) are excluded
+    by this scope — a per-region ``bird:confirmed`` must not be read as a
+    capture-level one."""
+    return _find(root, "//rdf:RDF/rdf:Description")
+
+
+def _bird_desc(root):
+    """The top-level ``rdf:Description`` that carries the capture-level
+    ``bird:*`` fields — the block ExifTool writes them into for a
+    namespace-scattered sidecar (a plain ``descs[0]`` would land capture-level
+    writes in an unrelated first block, e.g. Iptc4xmpCore, splitting the bird
+    record). Falls back to the first top-level block for a fresh pipeline sidecar."""
+    descs = _top_descs(root)
+    if not descs:
+        raise RuntimeError("could not locate rdf:Description in sidecar XML")
+    for d in descs:
+        if any(c.tag.startswith(f"{{{BIRD_NS}}}") for c in d):
+            return d
+    return descs[0]
+
+
 def _set_text(parent, tag, ns_uri, value):
     from lxml import etree
     el = parent.find(f"{{{ns_uri}}}{tag}")
@@ -4378,16 +4405,17 @@ def sidecar_confirmed(sidecar: Path) -> str | None:
         return None
     try:
         root = _xmp_tree(sidecar)
-        # The CAPTURE-LEVEL confirmation — a direct child of the top
-        # rdf:Description. A per-region bird:confirmed (inside bird:regions) is
-        # a different, per-bird verdict and is not the capture's confirmed
-        # species (see _root_frozen for the same scoping).
-        descs = _find(root, "//rdf:Description")
-        if not descs:
-            return None
-        for el in descs[0].findall(f"{{{BIRD_NS}}}confirmed"):
-            if el.text and el.text.strip():
-                return el.text.strip()
+        # The CAPTURE-LEVEL confirmation — a direct child of a TOP-LEVEL
+        # rdf:Description. ExifTool scatters a sidecar's namespaces over
+        # several blocks, so the flag can live in ANY of them (here block 2,
+        # the bird block — not the first). A per-region bird:confirmed (inside
+        # bird:regions, a NESTED rdf:Description) is a different, per-bird
+        # verdict and is not the capture's confirmed species (see _root_frozen
+        # for the same scoping, and _top_descs for the block scope).
+        for desc in _top_descs(root):
+            for el in desc.findall(f"{{{BIRD_NS}}}confirmed"):
+                if el.text and el.text.strip():
+                    return el.text.strip()
     except Exception:
         pass
     return None
@@ -4406,16 +4434,17 @@ def _root_frozen(root) -> bool:
     by other DarwinCore-aware software — signals a human verdict and protects
     the record from being rewritten.
 
-    ``bird:confirmed`` is scoped to the TOP-LEVEL ``rdf:Description``: a
-    PER-REGION ``bird:confirmed`` (inside ``bird:regions``, written by
+    ``bird:confirmed`` is scoped to the TOP-LEVEL ``rdf:Description`` blocks
+    (ExifTool scatters namespaces over several, so the flag may live in any of
+    them, not just the first): a PER-REGION ``bird:confirmed`` (inside
+    ``bird:regions``, a NESTED ``rdf:Description``, written by
     ``run_region_confirm``) is a per-bird verdict, NOT a capture-level one, and
     must never freeze the whole sidecar — otherwise ``--multi`` could not
     re-classify the still-unconfirmed regions of a partially-confirmed
     multi-bird capture.
     """
-    descs = _find(root, "//rdf:Description")
-    if descs:
-        for el in descs[0].findall(f"{{{BIRD_NS}}}confirmed"):
+    for desc in _top_descs(root):
+        for el in desc.findall(f"{{{BIRD_NS}}}confirmed"):
             if el.text and el.text.strip():
                 return True
     for el in _find(root, "//dwc:Identification/dwc:identificationVerificationStatus"):
@@ -5626,13 +5655,17 @@ def _set_confirmed(sidecar: Path, species: str | None, scientific: str = "",
     record of who assigned the taxon)."""
     from lxml import etree
     root = _xmp_tree(sidecar)
-    descs = _find(root, "//rdf:Description")
-    if not descs:
-        raise RuntimeError(f"could not locate rdf:Description in {sidecar}")
-    desc = descs[0]
+    desc = _bird_desc(root)
     if species is None:
-        for el in desc.findall(f"{{{BIRD_NS}}}confirmed"):
-            desc.remove(el)
+        # --unconfirm removes the CAPTURE-LEVEL flag from EVERY top-level
+        # rdf:Description: ExifTool scatters a sidecar's namespaces over
+        # several blocks, so the flag can live in any of them — a plain
+        # descs[0] clear leaves the real one behind in the later bird block
+        # (the reported multi-bird unconfirm bug). The dwc mirror is cleared
+        # across the whole document by _set_dwc_mirror's //dwc: sweep.
+        for d in _top_descs(root):
+            for el in d.findall(f"{{{BIRD_NS}}}confirmed"):
+                d.remove(el)
         _set_dwc_mirror(desc, species=None)
     else:
         # Completing a group-partial (no bird:confirmed yet): the dwc:Taxon
@@ -5648,7 +5681,8 @@ def _set_confirmed(sidecar: Path, species: str | None, scientific: str = "",
         group_ladder = {}
         if ladder is not None:
             group_ladder = ladder
-        elif not desc.findall(f"{{{BIRD_NS}}}confirmed"):
+        elif not [el for d in _top_descs(root)
+                  for el in d.findall(f"{{{BIRD_NS}}}confirmed")]:
             tax_els = desc.findall(f"{{{DWC_NS}}}Taxon")
             if tax_els:
                 for rank in ("kingdom", "phylum", "class", "order", "family", "genus"):
@@ -5783,15 +5817,14 @@ def _set_partial(sidecar: Path, label: str, *, photographer: str = "",
     """
     from lxml import etree
     root = _xmp_tree(sidecar)
-    descs = _find(root, "//rdf:Description")
-    if not descs:
-        raise RuntimeError(f"could not locate rdf:Description in {sidecar}")
-    desc = descs[0]
+    desc = _bird_desc(root)
     # A partial is not a final verdict: clear any stale bird:confirmed left by
     # an earlier full confirmation (the dwc freeze flag is dropped by
-    # _set_dwc_mirror's block refresh).
-    for el in desc.findall(f"{{{BIRD_NS}}}confirmed"):
-        desc.remove(el)
+    # _set_dwc_mirror's block refresh) from EVERY top-level rdf:Description —
+    # an exiftool-scattered sidecar can carry the flag in any block.
+    for d in _top_descs(root):
+        for el in d.findall(f"{{{BIRD_NS}}}confirmed"):
+            d.remove(el)
     _set_list(desc, "species", BIRD_NS, [label], "Seq")
     _set_list(desc, "confidence", BIRD_NS, ["1.00"], "Seq")
     _set_text(desc, "summary", BIRD_NS, f"{label} 100%")
@@ -6207,13 +6240,14 @@ def _set_capture_verified(sidecar: Path, species: str | None, scientific="",
     full dwc with verification status, and ``--multi`` skips it."""
     from lxml import etree
     root = _xmp_tree(sidecar)
-    descs = _find(root, "//rdf:Description")
-    if not descs:
-        raise RuntimeError(f"could not locate rdf:Description in {sidecar}")
-    desc = descs[0]
+    desc = _bird_desc(root)
     if species is None:
-        for el in desc.findall(f"{{{BIRD_NS}}}confirmed"):
-            desc.remove(el)
+        # Clear the CAPTURE-LEVEL flag from EVERY top-level rdf:Description
+        # (an exiftool-scattered sidecar can carry it in any block), then the
+        # dwc mirror across the whole document.
+        for d in _top_descs(root):
+            for el in d.findall(f"{{{BIRD_NS}}}confirmed"):
+                d.remove(el)
         _set_dwc_mirror(desc, species=None)
     else:
         # The capture-level bird:confirmed freeze marker is written ONLY on the
@@ -6235,11 +6269,9 @@ def _write_regions(sidecar: Path, regions: list[dict]):
     run_region_confirm to update one region (its confirmed markers + ladder)."""
     from lxml import etree
     root = _xmp_tree(sidecar)
-    descs = _find(root, "//rdf:Description")
-    if not descs:
-        raise RuntimeError(f"could not locate rdf:Description in {sidecar}")
-    _set_regions(descs[0], regions)
-    _canonicalize_desc(descs[0])
+    desc = _bird_desc(root)
+    _set_regions(desc, regions)
+    _canonicalize_desc(desc)
     _write_xmp(sidecar, root)
 
 
