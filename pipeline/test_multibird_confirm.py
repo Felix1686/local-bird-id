@@ -305,6 +305,37 @@ def run():
               birdid.sidecar_frozen(sidecar)
               and birdid.sidecar_confirmed(sidecar) == "Great Cormorant")
 
+        print("\n== R7: WHOLE-capture un-confirm clears EVERY region ==")
+        # The capture is fully confirmed (R6): every region carries its own
+        # verified marker. A whole-capture --unconfirm (no --bird-region) must
+        # clear them ALL — otherwise the per-region markers survive, the
+        # capture still reads as fully done and --multi keeps skipping it (the
+        # reported multi-bird un-confirm bug). The region RECORDS themselves
+        # (boxes + suggestions) are kept for a later --multi re-identify.
+        t7, s7, _ = birdid.run_confirm(root, "birds_branch", None, True,
+                                       manifest, {})
+        check("whole-capture unconfirm touched the sidecar",
+              t7 == 1 and s7 == 0, f"touched={t7} skipped={s7}")
+        st7 = region_confirm_state(sidecar)
+        check("every per-region confirmation cleared (ladder too)",
+              all(not r["confirmed"] and not r["scientificName"]
+                  and not r["verificationStatus"] for r in st7), str(st7))
+        check("capture un-frozen, not all regions confirmed, dwc removed",
+              not birdid.sidecar_frozen(sidecar)
+              and birdid.sidecar_confirmed(sidecar) is None
+              and not birdid._regions_all_confirmed(sidecar)
+              and dwc_verified(sidecar) == {"scientificName": "", "verbatim": "",
+                                            "status": ""},
+              str((birdid.sidecar_frozen(sidecar),
+                   birdid.sidecar_confirmed(sidecar),
+                   dwc_verified(sidecar))))
+        check("region RECORDS survive (boxes + suggestions, just un-verified)",
+              len(birdid._read_regions(sidecar)) == 2
+              and birdid.sidecar_multi(sidecar))
+        check("a second whole-capture unconfirm is a clean skip",
+              birdid.run_confirm(root, "birds_branch", None, True,
+                                 manifest, {})[1] == 1)
+
         print("\n== T1: whole-capture confirm on a multi-bird capture ==")
         # Un-fix the regions again (drop confirmations) to test whole-capture.
         birdid.run_region_confirm(root, "birds_branch", None, True, 0, manifest, TAX)

@@ -6037,14 +6037,30 @@ def run_confirm(root: Path, photo: str | None, species: str | None,
             # non-empty dwc identificationVerificationStatus (sidecar_frozen
             # covers both). _set_confirmed(sidecar, None) clears the dwc mirror
             # and removes bird:confirmed, so a dwc-only freeze is lifted too.
-            if not cur and not sidecar_frozen(sidecar):
+            # A MULTI-BIRD capture is frozen once EVERY per-region record is
+            # confirmed (_regions_all_confirmed) — a state that can hold with NO
+            # capture-level flag at all — so the whole-capture un-confirm must
+            # ALSO drop every per-region verification: otherwise the region
+            # markers survive, the capture still reads as fully done and --multi
+            # keeps skipping it (the reported multi-bird un-confirm bug). The
+            # region RECORDS (boxes + suggestions) are kept; only the per-bird
+            # verdicts are cleared, so a later --multi re-identifies them.
+            regions = _read_regions(sidecar)
+            regions_confirmed = any(r.get("confirmed") for r in regions)
+            if not cur and not sidecar_frozen(sidecar) and not regions_confirmed:
                 skipped += 1
                 continue
             _set_confirmed(sidecar, None)
+            if regions_confirmed:
+                for r in regions:
+                    _clear_region_confirmation(r)
+                _write_regions(sidecar, regions)
             m = manifest.get(str(sidecar))
             if m and "confirmed" in m:
                 del m["confirmed"]
-            notes.append(f"  {rel}: user-confirmed flag cleared")
+            notes.append(f"  {rel}: user-confirmed flag cleared"
+                         + (" (every region un-confirmed too)"
+                            if regions_confirmed else ""))
         elif group is not None:
             photographer = read_artist(_photo_for_sidecar(sidecar))
             if group_full:
