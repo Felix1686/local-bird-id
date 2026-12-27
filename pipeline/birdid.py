@@ -109,6 +109,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import numpy as np
 
@@ -133,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.6.0"
+PIPELINE_VERSION = "1.7.0"
 
 
 def _git_commit_short() -> str | None:
@@ -1570,6 +1571,17 @@ def _tracker_source_label(proximity):
     return "--tracks-dir"
 
 
+def _is_self_named_output(path: Path) -> bool:
+    """True for birdid's own per-folder GPX output: `<dir>/<dir>.gpx`.
+
+    Mirrors track-builder's skip rule (bin/track-builder, collect_trackers) so
+    the pipeline never reads its own previously-written track back in as an
+    input candidate on a later run."""
+    if path.suffix.lower() != ".gpx":
+        return False
+    return path.stem.lower() == path.parent.name.lower()
+
+
 def build_tracker_registry(pending, meta_map, tracks_dir=None):
     """Build the per-folder GPS-track registry for the pending captures.
 
@@ -1620,7 +1632,8 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
             except OSError:
                 entries = []
             for cand in entries:
-                if cand.is_file() and cand.suffix.lower() in TRACKER_PRIORITY:
+                if (cand.is_file() and not _is_self_named_output(cand)
+                        and cand.suffix.lower() in TRACKER_PRIORITY):
                     folder_cands[folder].append((cand, level))
             if d == d.parent:
                 break
@@ -1631,7 +1644,8 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
             except OSError:
                 entries = []
             for cand in entries:
-                if cand.is_file() and cand.suffix.lower() in TRACKER_PRIORITY:
+                if (cand.is_file() and not _is_self_named_output(cand)
+                        and cand.suffix.lower() in TRACKER_PRIORITY):
                     folder_cands[folder].append((cand, TRACKER_SCAN_DEPTH))
 
     # parse each distinct track file at most once (shared across folders)
@@ -1725,6 +1739,166 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
                      f"{n_match} GPS-less photo(s) in {_folder_note(folder)} "
                      f"[{match_desc}, {_tracker_source_label(chosen_prox)}]")
     return registry, notes
+
+
+# --------------------------------------------------------------------------
+# per-folder GPX output (track-builder parity)
+# --------------------------------------------------------------------------
+# Each folder that got an assigned GPS track also gets `<folder>/<folder>.gpx`:
+# the track's points clipped to the folder's photo window (the "where you
+# moved" line) plus a waypoint per photo with a resolved position. This is the
+# persistent artifact the standalone track-builder produces; the pipeline now
+# writes the same thing as a side output of a normal run. Disabled with
+# --no-track-gpx.
+
+def _gpx_output_name(folder: Path) -> str:
+    """`<folder>/<folder>.gpx` — track-builder's per-folder output name."""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", folder.name).strip("-") or "track"
+    return f"{name}.gpx"
+
+
+def _fmt_track_time(t) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def write_folder_gpx(folder: Path, info: _TrackerInfo, photo_dts,
+                     photo_positions, pad=TRACKER_TOL_SECONDS,
+                     creator=None) -> tuple[Path, int, int] | None:
+    """Write the folder's per-folder GPX track exactly like track-builder does.
+
+    Output is ``<folder>/<folder-name>.gpx``: the chosen track's points CLIPPED
+    to the folder's photo window (converted to the tracker clock via
+    ``info.offset`` and padded by ``pad`` seconds) form the ``<trkseg>``
+    movement line, and every photo with a resolved position is a ``<wpt>``.
+    Times are the TRACKER's clock (usually UTC), matching the source file.
+    ``photo_dts`` are the folder's capture datetimes in the CAMERA clock (used
+    only to clip the window); ``photo_positions`` is an iterable of
+    (name, dt, lat, lon, alt) with dt in the camera clock (alt may be None).
+
+    Returns ``(out_path, n_line, n_wpt)``, or None when there is nothing to
+    write (no capture times, or no track point inside the window).
+    """
+    dts = [dt for dt in photo_dts if dt is not None]
+    if not dts or not info or not info.points:
+        return None
+    pad = timedelta(seconds=pad)
+    w0 = min(dts) + timedelta(seconds=info.offset) - pad
+    w1 = max(dts) + timedelta(seconds=info.offset) + pad
+    times = info.times
+    lo = bisect.bisect_left(times, w0)
+    hi = bisect.bisect_right(times, w1)
+    line = info.points[lo:hi]
+    if not line:
+        return None
+
+    waypoints = []
+    for name, dt, lat, lon, alt in photo_positions:
+        if lat is None or lon is None or dt is None:
+            continue
+        waypoints.append((name, dt, lat, lon, alt))
+
+    out = folder / _gpx_output_name(folder)
+    name = folder.name or "track"
+    lats = [p[1] for p in line]
+    lons = [p[2] for p in line]
+    creator = creator or f"birdid {PIPELINE_VERSION}"
+    desc = (f"{name} - {len(waypoints)} photo(s), track from "
+            f"{info.path.name}")
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<gpx version="1.1" creator="{escape(creator)}" '
+        'xmlns="http://www.topografix.com/GPX/1/1" '
+        'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
+        'xsi:schemaLocation="http://www.topografix.com/GPX/1/1 '
+        'http://www.topografix.com/GPX/1/1/gpx.xsd">',
+        "  <metadata>",
+        f"    <name>{escape(name)}</name>",
+        f"    <desc>{escape(desc)}</desc>",
+        f"    <time>{_fmt_track_time(line[0][0])}</time>",
+        f'    <bounds minlat="{min(lats):.8f}" minlon="{min(lons):.8f}" '
+        f'maxlat="{max(lats):.8f}" maxlon="{max(lons):.8f}"/>',
+        "  </metadata>",
+        "  <trk>",
+        f"    <name>{escape(name)}</name>",
+        "    <type>photo-track</type>",
+        "    <trkseg>",
+    ]
+    for t, la, lo, alt in line:
+        lines.append(f'      <trkpt lat="{la:.8f}" lon="{lo:.8f}">')
+        if alt is not None:
+            lines.append(f"        <ele>{alt:.1f}</ele>")
+        lines.append(f"        <time>{_fmt_track_time(t)}</time>")
+        lines.append("      </trkpt>")
+    lines.append("    </trkseg>")
+    lines.append("  </trk>")
+    for wp_name, dt, la, lo, alt in waypoints:
+        lines.append(f'  <wpt lat="{la:.8f}" lon="{lo:.8f}">')
+        lines.append(f"    <name>{escape(wp_name)}</name>")
+        if alt is not None:
+            lines.append(f"    <ele>{alt:.1f}</ele>")
+        # waypoint time in the TRACKER clock too, so the points sit on the line
+        lines.append(f"    <time>{_fmt_track_time(dt + timedelta(seconds=info.offset))}</time>")
+        lines.append("  </wpt>")
+    lines.append("</gpx>")
+    try:
+        out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        return None
+    return out, len(line), len(waypoints)
+
+
+class _FolderTrackCollector:
+    """Per-folder accumulator for the per-folder GPX output.
+
+    The classify run (and --upgrade-sidecars) resolve each photo's location
+    inside a loop; this collects, for every folder that got a _TrackerInfo, the
+    capture datetimes and the resolved photo positions, so the GPX track can be
+    written once after the loop (or reported in --dry-run) without touching
+    build_tracker_registry's pure model."""
+
+    def __init__(self, tracker_map):
+        self.tracker_map = tracker_map or {}
+        self.dts: dict[str, list] = defaultdict(list)
+        self.pos: dict[str, list] = defaultdict(list)
+
+    def add(self, path: Path, meta: dict, lat, lon, gps_src, alt):
+        folder = str(path.resolve().parent)
+        if folder not in self.tracker_map:
+            return
+        dt = meta.get("datetime")
+        if dt:
+            self.dts[folder].append(dt)
+        if gps_src in _GPS_SOURCES and lat is not None and lon is not None:
+            self.pos[folder].append((path.stem, dt, lat, lon, alt))
+
+    def emit(self, dry_run=False) -> list[str]:
+        """Write the per-folder GPX files (or report them in --dry-run).
+
+        Returns a list of log lines (one per folder): what was written / would
+        be written, or why not."""
+        lines = []
+        for folder, info in self.tracker_map.items():
+            folder_p = Path(folder)
+            dts = self.dts.get(folder)
+            if not dts:
+                lines.append(f"[track-gpx] {folder_p.name}: photos have no "
+                             "capture time - no GPX track written")
+                continue
+            if dry_run:
+                out = folder_p / _gpx_output_name(folder_p)
+                n_wpt = len(self.pos.get(folder, []))
+                lines.append(f"[track-gpx] would write {out} ({n_wpt} photo "
+                             f"waypoint(s), track from {info.path.name})")
+                continue
+            res = write_folder_gpx(folder_p, info, dts, self.pos.get(folder, []))
+            if res is None:
+                lines.append(f"[track-gpx] {folder_p.name}: no track points "
+                             "inside the photo window - no GPX written")
+                continue
+            out, n_line, n_wpt = res
+            lines.append(f"[track-gpx] wrote {out} ({n_line} track point(s) "
+                         f"from {info.path.name}, {n_wpt} photo waypoint(s))")
+        return lines
 
 
 CHECKLIST_PATTERNS = ("*_observations.csv", "*checklist*.csv", "*ebird*.csv")
@@ -5308,7 +5482,8 @@ def _bird_tax_rank_el(tree, rank):
 def upgrade_sidecars(root: Path, data_dir: Path | None = None,
                      report=None, nearby_window: timedelta | None = None,
                      repair_taxonomy: bool = False,
-                     tracks_dir: Path | str | list | None = None
+                     tracks_dir: Path | str | list | None = None,
+                     no_track_gpx: bool = False,
                      ) -> tuple[int, int]:
     """Bring every bird sidecar under `root` up to the current PIPELINE_VERSION.
 
@@ -5411,6 +5586,7 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
     tracker_map, _tracker_notes = (
         build_tracker_registry(photos, meta_map, tracks_dir=tracks_dir)
         if photos else ({}, []))
+    track_collector = _FolderTrackCollector(tracker_map)
     nearby_map = compute_nearby_gps(meta_map) if nearby_window else {}
 
     # Second pass: eligibility is EXIF-informed — only a sidecar that would
@@ -5437,6 +5613,8 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             lat, lon, gps_src, alt = resolve_location(
                 photo, meta, dir_gps, tracker_map, nearby_map,
                 nearby_window) if photo else (None, None, "none", None)
+            if photo is not None:
+                track_collector.add(photo, meta, lat, lon, gps_src, alt)
             dt_utc = meta.get("datetime_utc")
             old_dt = desc.find(f"{{{EXIF_NS}}}DateTimeOriginal")
             old_dt_text = (old_dt.text or "") if old_dt is not None else ""
@@ -5533,6 +5711,12 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
                       "no capture time or GPS resolved from the photo")
         except Exception as e:  # noqa: BLE001 - one bad sidecar must not abort the pass
             _skip(sidecar, "write-error", f"{e}")
+    # Per-folder GPX track output (track-builder parity): the backfill also
+    # produces the `<folder>/<folder>.gpx` artifact when a track was assigned.
+    if not no_track_gpx:
+        for line in track_collector.emit(dry_run=False):
+            if report is not None:
+                report.plain_line(line)
     return upgraded, skipped
 
 
@@ -7360,6 +7544,13 @@ def main():
                          "like a tracker found in the photo tree / scan root. "
                          "Use when the day's tracks live outside the photos "
                          "(default: none)")
+    ap.add_argument("--no-track-gpx", action="store_true",
+                    help="do not write the per-folder GPX track file "
+                         "(`<folder>/<folder>.gpx`, from the GPS track matched "
+                         "to that folder - the 'where you moved' line plus a "
+                         "waypoint per geotagged photo). Written by default "
+                         "alongside the sidecars, like the standalone "
+                         "track-builder's output")
     ap.add_argument("--gps-window-minutes", type=int, default=NEARBY_WINDOW_MINUTES,
                     help="+/-N minutes a photo with no GPS (and no track match) "
                          "may borrow the position of a sibling photo that HAS "
@@ -7860,7 +8051,8 @@ def main():
                                              report=report,
                                              nearby_window=nearby_window,
                                              repair_taxonomy=args.repair_taxonomy,
-                                             tracks_dir=args.tracks_dir)
+                                             tracks_dir=args.tracks_dir,
+                                             no_track_gpx=args.no_track_gpx)
         line = (f"birdid: upgraded {upgraded} sidecar(s) to pipeline "
                 f"{PIPELINE_VERSION}")
         if skipped:
@@ -8228,6 +8420,9 @@ def main():
                     pending, meta_map, tracks_dir=args.tracks_dir)
                 for note in tracker_notes:
                     tui.plain_line(note)
+            # Per-folder GPX output (track-builder parity): collects each
+            # capture's resolved position per folder, emitted after the loop.
+            track_collector = _FolderTrackCollector(tracker_map)
 
             # --- Phase 1.6: no-GPS region override (one question per run) ---
             # Photos with no usable GPS resolve to --region (default DE). In TUI
@@ -8382,6 +8577,7 @@ def main():
                     lat, lon, gps_src, alt = resolve_location(
                         primary, meta, dir_gps, tracker_map, nearby_map,
                         nearby_window)
+                    track_collector.add(primary, meta, lat, lon, gps_src, alt)
                     if region_override is not None and gps_src == "none":
                         # user supplied a region for the GPS-less photos this run
                         region = region_override
@@ -8754,6 +8950,16 @@ def main():
                 if stop_early:
                     summary_lines.append(f"note: {stop_early_note}")
                     break
+
+            # --- Phase 3.5: per-folder GPX track output (track-builder parity) ---
+            # Each folder with an assigned GPS track gets `<folder>/<folder>.gpx`
+            # (movement line clipped to the folder's photo window + photo
+            # waypoints) — the same artifact track-builder produces, so the user
+            # can see where they moved. --no-track-gpx turns it off; --dry-run
+            # reports instead of writing.
+            if not args.no_track_gpx:
+                for line in track_collector.emit(dry_run=args.dry_run):
+                    tui.plain_line(line)
 
             # --- report ---
             # Per-folder full-snapshot reports + a parent index (feature 1).

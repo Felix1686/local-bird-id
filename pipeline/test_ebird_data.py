@@ -752,6 +752,81 @@ def run():
           src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
           f"{src} {lat} {lon}")
 
+    # --- per-folder GPX output (track-builder parity) ---
+    import xml.etree.ElementTree as ET
+    NS = "{http://www.topografix.com/GPX/1/1}"
+    # D) a folder with an assigned track emits <folder>/<folder>.gpx: the
+    #    track clipped to the photo window as the movement line + a waypoint
+    #    per geotagged photo.
+    pdirD = Path(tempfile.mkdtemp(prefix="birdid_td_"))
+    _mk_gpx(pdirD / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+    capsD, metaD = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(pdirD, f"IMG_{i:04d}")
+        capsD.append(c)
+        metaD[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 5)}
+    regD, _ = birdid.build_tracker_registry(capsD, metaD)
+    infoD = regD.get(str(pdirD.resolve()))
+    check("gpx: registry assigned the folder a track", infoD is not None)
+    colD = birdid._FolderTrackCollector(regD)
+    for c in capsD:
+        ph = c.primary()
+        meta = metaD[str(ph.resolve())]
+        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regD)
+        colD.add(ph, meta, lat, lon, src, alt)
+    out_name = birdid._gpx_output_name(pdirD)
+    resD = birdid.write_folder_gpx(pdirD, infoD,
+                                   [m["datetime"] for m in metaD.values()],
+                                   colD.pos[str(pdirD.resolve())])
+    check("gpx: writes <folder>/<folder>.gpx",
+          resD is not None and resD[0] == pdirD / out_name, f"{resD}")
+    gpx_path = pdirD / out_name
+    check("gpx: file exists", gpx_path.is_file())
+    rootD = ET.parse(gpx_path).getroot()
+    check("gpx: metadata name = folder basename",
+          rootD.findtext(f"{NS}metadata/{NS}name") == pdirD.name)
+    trkpts = rootD.findall(f".//{NS}trkpt")
+    wpts = rootD.findall(f".//{NS}wpt")
+    check("gpx: track line clipped to the photo window",
+          3 <= len(trkpts) <= 6, f"{len(trkpts)}")
+    check("gpx: one waypoint per geotagged photo",
+          len(wpts) == len(capsD), f"{len(wpts)}")
+    off = infoD.offset
+    pad = timedelta(seconds=birdid.TRACKER_TOL_SECONDS)
+    w0 = min(m["datetime"] for m in metaD.values()) \
+        + timedelta(seconds=off) - pad
+    w1 = max(m["datetime"] for m in metaD.values()) \
+        + timedelta(seconds=off) + pad
+    pts_times = [datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
+                 for p in trkpts]
+    check("gpx: line points inside the padded photo window (tracker clock)",
+          all(w0 <= t <= w1 for t in pts_times),
+          f"{min(pts_times)}..{max(pts_times)}")
+
+    # E) the emitted <dir>/<dir>.gpx is NOT picked up as an input candidate on
+    #    the next run (self-named output skip, like track-builder) — otherwise
+    #    the output would be read back and re-emitted forever.
+    regE, notesE = birdid.build_tracker_registry(capsD, metaD)
+    infoE = regE.get(str(pdirD.resolve()))
+    check("gpx: emitted <dir>/<dir>.gpx is skipped as an input track",
+          infoE is not None and infoE.path.name == "day.gpx",
+          f"{infoE and infoE.path.name} | {notesE}")
+
+    # F) the collector reports in dry-run without writing; with no tracker
+    #    assigned there is nothing to emit.
+    before_mtime = gpx_path.stat().st_mtime_ns
+    linesD = colD.emit(dry_run=True)
+    check("gpx: dry-run reports 'would write' without touching the file",
+          any("would write" in ln for ln in linesD)
+          and gpx_path.stat().st_mtime_ns == before_mtime, f"{linesD}")
+    linesN = birdid._FolderTrackCollector({}).emit()
+    check("gpx: no tracker assigned -> no GPX lines",
+          linesN == [], f"{linesN}")
+
     # --- bird-name locale cache (`--ebird-names`) ---
     # The pure builder: species-category rows -> {scientific: name}, written
     # under <data_dir>/names/<locale>.json. Subspecies/forms are dropped; the

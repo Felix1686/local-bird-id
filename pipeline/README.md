@@ -199,6 +199,12 @@ fires for it):
   Ties break by proximity (nearer source) then format (`.gpx` > `.LOG` >
   `.TES`). The run log / dry-run shows the assignment per folder (track name,
   source, and time match).
+- **Per-folder GPX output** (track-builder parity): every folder that got an
+  assigned track also gets `<folder>/<folder>.gpx` — the track's points clipped
+  to that folder's photo window (the "where you moved" line) plus a waypoint
+  per geotagged photo, in the track's clock (usually UTC). Written by default
+  alongside the sidecars; `--no-track-gpx` disables it. The emitted
+  `<dir>/<dir>.gpx` is never read back as an input track on a later run.
 - **Formats** — all three carry a full date+time in every point:
   - `.gpx` — standard GPX XML `<trkpt>` points with `<time>`.
   - `.LOG` — Canon GP-E2 NMEA `$GPRMC` sentences (UTC time + date + position).
