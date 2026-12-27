@@ -653,6 +653,105 @@ def run():
           reg3[str(f3.resolve())].kind == "gpx",
           reg3[str(f3.resolve())].kind)
 
+    # --- track-builder integration: --tracks-dir + time-span assignment ---
+    def _mk_gpx(path, points, name="trk"):
+        """points = [(datetime, lat, lon)] -> a tiny one-segment GPX file."""
+        trkpts = "".join(
+            f'<trkpt lat="{la}" lon="{lo}"><time>{t.isoformat()}Z</time></trkpt>'
+            for t, la, lo in points)
+        path.write_text(
+            '<?xml version="1.0"?>'
+            '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+            f'<trk><name>{name}</name><trkseg>{trkpts}</trkseg></trk></gpx>',
+            encoding="utf-8")
+
+    # A) a dedicated --tracks-dir serves photo folders that have no track of
+    #    their own (the day's tracks live outside the photo tree).
+    pdirA = Path(tempfile.mkdtemp(prefix="birdid_ta_"))
+    tdirA = Path(tempfile.mkdtemp(prefix="birdid_tdir_"))
+    _mk_gpx(tdirA / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+    capsA, metaA = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(pdirA, f"IMG_{i:04d}")
+        capsA.append(c)
+        metaA[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 5)}
+    regA, notesA = birdid.build_tracker_registry(capsA, metaA, tracks_dir=tdirA)
+    infoA = regA.get(str(pdirA.resolve()))
+    check("--tracks-dir serves a GPS-less photo folder (no local track)",
+          infoA is not None and infoA.kind == "gpx"
+          and infoA.path.name == "day.gpx", f"{notesA}")
+    lat, lon, src, _ = birdid.resolve_location(
+        capsA[0].primary(), metaA[str(capsA[0].primary().resolve())], {}, regA)
+    check("tracks-dir track geotags the photo",
+          src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
+          f"{src} {lat} {lon}")
+
+    # B) time-span matching: two tracks in --tracks-dir, two subfolders shot on
+    #    different days -> each folder gets the track whose window matches it.
+    rootB = Path(tempfile.mkdtemp(prefix="birdid_tb_"))
+    fa = rootB / "shoot-morning"
+    fb = rootB / "shoot-afternoon"
+    fa.mkdir()
+    fb.mkdir()
+    tdirB = rootB / "gps"                      # --tracks-dir, outside the tree
+    tdirB.mkdir()
+    day2 = base_day + timedelta(days=1)
+    _mk_gpx(tdirB / "0501.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i),
+              1.30, 103.80) for i in range(61)], name="0501")   # day 1 09:50..10:50
+    _mk_gpx(tdirB / "0502.gpx",
+            [(day2 + timedelta(hours=9, minutes=50) + timedelta(minutes=i),
+              2.30, 104.80) for i in range(61)], name="0502")   # day 2 09:50..10:50
+    capsB, metaB = [], {}
+    for folder, day, coord in ((fa, base_day, (1.30, 103.80)),
+                               (fb, day2, (2.30, 104.80))):
+        for i in range(3):
+            c, ph = _mk_cap(folder, f"IMG_{i:04d}")
+            capsB.append(c)
+            metaB[str(ph.resolve())] = {"lat": None, "lon": None,
+                                        "datetime": day + timedelta(hours=10,
+                                                                    minutes=i * 10)}
+    regB, notesB = birdid.build_tracker_registry(capsB, metaB, tracks_dir=tdirB)
+    infoB1 = regB.get(str(fa.resolve()))
+    infoB2 = regB.get(str(fb.resolve()))
+    check("time-span: morning folder gets the day-1 track",
+          infoB1 is not None and infoB1.path.name == "0501.gpx", f"{notesB}")
+    check("time-span: afternoon folder gets the day-2 track",
+          infoB2 is not None and infoB2.path.name == "0502.gpx", f"{notesB}")
+
+    # C) a folder's own STALE track (no time overlap) loses to the scan-root
+    #    track that actually matches the photos (time-span beats proximity).
+    rootC = Path(tempfile.mkdtemp(prefix="birdid_tc_"))
+    fchild = rootC / "shoot"
+    fchild.mkdir()
+    stale_day = base_day - timedelta(days=3)
+    _mk_gpx(fchild / "stale.gpx",
+            [(stale_day + timedelta(hours=9) + timedelta(minutes=i), 9.0, 9.0)
+             for i in range(5)], name="stale")              # folder's own, wrong day
+    _mk_gpx(rootC / "today.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="today")  # scan root, right day
+    capsC, metaC = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(fchild, f"IMG_{i:04d}")
+        capsC.append(c)
+        metaC[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 10)}
+    regC, notesC = birdid.build_tracker_registry(capsC, metaC)
+    infoC = regC.get(str(fchild.resolve()))
+    check("a folder's stale track loses to the scan-root track that time-matches",
+          infoC is not None and infoC.path.name == "today.gpx", f"{notesC}")
+    lat, lon, src, _ = birdid.resolve_location(
+        capsC[0].primary(), metaC[str(capsC[0].primary().resolve())], {}, regC)
+    check("time-matched root track geotags the folder",
+          src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
+          f"{src} {lat} {lon}")
+
     # --- bird-name locale cache (`--ebird-names`) ---
     # The pure builder: species-category rows -> {scientific: name}, written
     # under <data_dir>/names/<locale>.json. Subspecies/forms are dropped; the

@@ -188,8 +188,17 @@ instead of the `--region` default (and the pause-and-ask prompt below never
 fires for it):
 
 - **Auto-detect**: birdid looks for a `.gpx`, `.LOG` or `.TES` file in the
-  photo folder (and up to 3 ancestor levels, for a trip-root layout); the
-  nearest file wins, `.gpx` > `.LOG` > `.TES`. `--no-tracker` disables this.
+  photo folder (and up to 3 ancestor levels, for a trip-root layout).
+  `--no-tracker` disables this.
+- **`--tracks-dir DIR`** (repeatable): a dedicated GPS-track folder outside the
+  photo tree — every `.gpx`/`.LOG`/`.TES` in it is a candidate for the whole
+  run, for when the day's tracks live in their own folder (e.g. `~/gps-tracks`).
+- **Time-span matching**: each folder gets the track whose time span best
+  matches its photo window (most overlap wins) — a folder's own stale track
+  never blocks the correct day's track in the scan root or `--tracks-dir`.
+  Ties break by proximity (nearer source) then format (`.gpx` > `.LOG` >
+  `.TES`). The run log / dry-run shows the assignment per folder (track name,
+  source, and time match).
 - **Formats** — all three carry a full date+time in every point:
   - `.gpx` — standard GPX XML `<trkpt>` points with `<time>`.
   - `.LOG` — Canon GP-E2 NMEA `$GPRMC` sentences (UTC time + date + position).
