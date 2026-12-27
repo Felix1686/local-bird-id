@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.8.1"
+PIPELINE_VERSION = "1.8.2"
 
 
 def _git_commit_short() -> str | None:
@@ -5717,7 +5717,14 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             if not descs:
                 _skip(sidecar, "unreadable", "no rdf:Description block")
                 continue
-            desc = descs[0]
+            # Bird-ness spans the WHOLE sidecar, not the first block: ExifTool
+            # (the viewer's confirm writer) scatters namespaces over several
+            # rdf:Description blocks, so the bird: block can be 3rd (after
+            # Iptc4xmpCore/aux) — a plain descs[0] check would wrongly reject
+            # a valid birdid sidecar as "not a birdid sidecar". _bird_desc
+            # finds the block that carries bird:* (falls back to descs[0] for
+            # genuinely foreign XMP, so real non-bird files are still skipped).
+            desc = _bird_desc(tree)
             has_bird = any(el.tag.startswith(f"{{{BIRD_NS}}}")
                            for el in desc)
             if not has_bird:
@@ -5755,7 +5762,11 @@ def upgrade_sidecars(root: Path, data_dir: Path | None = None,
             if not descs:
                 _skip(sidecar, "unreadable", "no rdf:Description block")
                 continue
-            desc = descs[0]
+            # Same scattered-block handling as the scan pass: bird:pipelineVersion
+            # (and the writes below) must go to the block that carries bird:*,
+            # never the first block (Iptc4xmpCore/aux) of an ExifTool-rewritten
+            # sidecar.
+            desc = _bird_desc(tree)
             ver_el = desc.find(f"{{{BIRD_NS}}}pipelineVersion")
             ver = (ver_el.text or "").strip() if ver_el is not None else ""
             photo = photo_map[sidecar]
