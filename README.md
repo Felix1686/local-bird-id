@@ -443,7 +443,11 @@ run to the NPU.
 
 Multi-bird analysis (`--multi`, or flagged captures from the viewer) works
 **without any extra download**: boxes the user drew/confirmed manually are
-always the authoritative set and are identified as-is. What needs the
+always the authoritative set and are identified as-is. `--multi` is a
+**filter** (like `--partial-only`): a multi run processes *only* the captures
+flagged "contains multiple birds", never the folder's other pending work —
+group-partial captures are re-identified with `--partial-only`, not with
+`--multi`. What needs the
 **dedicated ONNX object detector** is **automated** box detection — finding
 bird regions in a photo the user did not box.
 

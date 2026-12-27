@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.8.0"
+PIPELINE_VERSION = "1.8.1"
 
 
 def _git_commit_short() -> str | None:
@@ -7745,9 +7745,13 @@ def main():
                          "re-running is naturally idempotent. No --force "
                          "needed: partials are re-processed on their own.")
     ap.add_argument("--multi", action="store_true",
-                    help="multi-bird analysis (OPT-IN): re-process every "
-                         "capture flagged 'contains multiple birds' "
-                         "(bird:multiBird=true, set from the viewer). Each "
+                    help="multi-bird analysis (OPT-IN). A FILTER, like "
+                         "--partial-only: process ONLY captures flagged "
+                         "'contains multiple birds' "
+                         "(bird:multiBird=true, set from the viewer), and "
+                         "nothing else — the folder's other pending work "
+                         "(group-partials, no-data, ...) is NOT re-processed "
+                         "by a multi run. Each "
                          "flagged photo's boxes are cropped and classified "
                          "with the same regional ladder as the whole image, "
                          "and the sidecar gets per-region candidate lists "
@@ -8412,22 +8416,49 @@ def main():
                                        f"{sc.name}: {e}")
             status = classify_capture(cap, args.force)
             # A capture the viewer flagged 'contains multiple birds' is a
-            # re-runnable request: under --multi it is ALWAYS queued for
-            # multi-bird analysis, even if its whole-image sidecar is already
-            # done. The flag never makes a capture pending on a normal run
-            # (single-bird behaviour is unchanged), and a frozen/confirmed
-            # capture stays exempt — with ONE exception: a multi-bird capture
-            # whose regions are ALL user-confirmed is fully done (every bird
-            # verified), so it is skipped even though no capture-level
-            # confirmation was ever written (e.g. the viewer confirmed the
-            # regions directly); a capture with only SOME regions confirmed is
-            # still queued, and the --multi loop re-classifies exactly the
-            # unconfirmed regions (see _classify_boxes).
-            if (getattr(args, "multi", False) and sidecar_multi(cap.sidecar())
-                    and status != "confirmed"
-                    and not (sidecar_multi(cap.sidecar())
-                             and _regions_all_confirmed(cap.sidecar()))):
+            # re-runnable request: under --multi it is queued for multi-bird
+            # analysis when it still has work, even if its whole-image sidecar
+            # is already done. The flag never makes a capture pending on a
+            # normal run (single-bird behaviour is unchanged), and a
+            # frozen/confirmed capture stays exempt — with ONE exception: a
+            # multi-bird capture whose regions are ALL user-confirmed is fully
+            # done (every bird verified), so it is skipped even though no
+            # capture-level confirmation was ever written (e.g. the viewer
+            # confirmed the regions directly); a capture with only SOME regions
+            # confirmed is still queued, and the --multi loop re-classifies
+            # exactly the unconfirmed regions (see _classify_boxes).
+            is_multi = sidecar_multi(cap.sidecar())
+            multi_needs_work = (is_multi and status != "confirmed"
+                                and not (is_multi
+                                         and _regions_all_confirmed(cap.sidecar())))
+            if getattr(args, "multi", False) and multi_needs_work:
                 status = "pending"
+            if getattr(args, "multi", False) and not args.partial_only:
+                # --multi is a FILTER, not an adder — parallel to
+                # --partial-only: a --multi run queues ONLY the captures
+                # flagged 'contains multiple birds' that still have work, and
+                # NEVER re-sweeps the folder's normal pending backlog
+                # (group-partials, no-data, as-bird requests, ...). Without
+                # this, a --multi run silently reprocessed every group-partial
+                # capture too — a real folder queued 91 partials on top of 5
+                # multi captures, which reads as '--multi processed things it
+                # should not'. The counters below stay folder-wide so the
+                # report remains honest.
+                if multi_needs_work:
+                    pending.append(cap)
+                if status == "partial":
+                    partial_n += 1
+                elif status == "confirmed":
+                    confirmed_n += 1
+                elif status == "done":
+                    done_n += 1
+                elif status == "non-bird":
+                    nb_n += 1
+                elif status in ("low-confidence", "no-data", "pending"):
+                    pass  # out of scope (or just queued) — nothing to report
+                else:
+                    error_n += 1
+                continue
             if status == "partial":
                 # group-partial confirmation: the viewer pinned the subject's
                 # group but not the species, so birdid must re-identify it —
@@ -8495,6 +8526,11 @@ def main():
                     "partial-only: only group-partial captures queued "
                     f"({partial_only_skipped_n} skipped - not a group-partial); "
                     "each identified prefixed to its pinned group.")
+            if getattr(args, "multi", False) and not args.partial_only:
+                summary_lines.append(
+                    "multi-only: only captures flagged 'contains multiple "
+                    "birds' are queued; every other capture is skipped "
+                    "(group-partials need --partial-only, not --multi).")
             if args.force:
                 summary_lines.append(
                     "forced run: all captures would be re-identified in place "
