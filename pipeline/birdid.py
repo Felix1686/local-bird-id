@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.7.0"
+PIPELINE_VERSION = "1.7.1"
 
 
 def _git_commit_short() -> str | None:
@@ -1348,12 +1348,26 @@ def _nmea_degmin(v: float) -> float | None:
 
 def parse_log_track(path: Path) -> list | None:
     """Canon GP-E2 .LOG: NMEA $GPRMC/$GNRMC sentences (UTC time + date +
-    position, ddmm.mmmm). GPRMC carries no elevation, so every point's altitude
-    is None."""
+    position, ddmm.mmmm). Each fix is paired with a $GPGGA/$GNGGA sentence that
+    carries the altitude (field 9, meters above MSL), so the matching RMC
+    point's altitude is that of the GGA with the same UTC timestamp. A point
+    whose file has no GGA sentence (or an invalid fix) keeps altitude None."""
     try:
         lines = path.read_text(errors="replace").splitlines()
     except OSError:
         return None
+    # Altitude by UTC time (hhmmss.ss): the paired RMC line uses the same value.
+    alt_by_time = {}
+    for line in lines:
+        if not (line.startswith("$GPGGA") or line.startswith("$GNGGA")):
+            continue
+        f = line.split(",")
+        if len(f) < 10 or f[6] == "0":   # fix quality 0 = no fix, no altitude
+            continue
+        try:
+            alt_by_time[f[1]] = float(f[9])
+        except (ValueError, IndexError):
+            continue
     pts = []
     for line in lines:
         if not (line.startswith("$GPRMC") or line.startswith("$GNRMC")):
@@ -1381,7 +1395,7 @@ def parse_log_track(path: Path) -> list | None:
             dt = datetime(2000 + yy, mo, dd, hh, mm, ss)
         except ValueError:
             continue
-        pts.append((dt, lat, lon, None))
+        pts.append((dt, lat, lon, alt_by_time.get(t)))
     pts.sort(key=lambda p: p[0])
     return pts or None
 

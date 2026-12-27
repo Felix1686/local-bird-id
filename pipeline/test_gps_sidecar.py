@@ -259,10 +259,14 @@ def run():
         check("TES altitude kept",
               tes[0][3] == 120, repr(tes[0]))
         lg = tmp / "t.log"
-        lg.write_text("$GPRMC,080000.00,A,5200.0000,N,01300.0000,E,0.0,0.0,050126,,,A*XX\n")
+        lg.write_text("$GPGGA,080000.00,5200.0000,N,01300.0000,E,1,08,0.9,545.4,M,46.9,M,,*47\n"
+                      "$GPRMC,080000.00,A,5200.0000,N,01300.0000,E,0.0,0.0,050126,,,A*XX\n"
+                      "$GNRMC,080100.00,A,5201.0000,N,01301.0000,E,0.0,0.0,050126,,,A*XX\n")
         log = birdid.parse_log_track(lg)
-        check("LOG (GPRMC) has no altitude",
-              log[0][3] is None, repr(log[0]))
+        check("LOG altitude captured from paired GGA",
+              log[0][3] == 545.4, repr(log[0]))
+        check("LOG point without a paired GGA -> None altitude",
+              log[1][3] is None, repr(log[1]))
 
     print("\n== read_exif altitude ==")
     with tempfile.TemporaryDirectory(prefix="birdid-gps-") as tmpd:
