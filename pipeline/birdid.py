@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.7.1"
+PIPELINE_VERSION = "1.8.0"
 
 
 def _git_commit_short() -> str | None:
@@ -1250,6 +1250,16 @@ def folder_date(path: Path) -> datetime | None:
 TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # plain preference order
 TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
 TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
+# Source-priority track merge (track-builder parity, bin/track-builder
+# apply_merge): a folder may have several track files for the same outing
+# (.gpx + .LOG + .TES). The .gpx is the precise primary line; .LOG/.TES points
+# only fill holes where the nearest primary point is farther than
+# max(median .gpx cadence * TRACKER_GAP_FACTOR, TRACKER_MIN_GAP_SECONDS)
+# seconds — so a dense backup never duplicates the primary, but real gaps
+# (recorder off / lost fix) get filled from any format. Exact-timestamp
+# duplicates are collapsed.
+TRACKER_GAP_FACTOR = 5.0
+TRACKER_MIN_GAP_SECONDS = 2.0
 # Spatial discontinuity threshold: when the two TRACK points that bracket a
 # photo's capture time are farther apart than this, the track has a real jump
 # (the recorder was turned off, or the photographer drove somewhere else). A
@@ -1440,6 +1450,74 @@ def parse_tes_track(path: Path) -> list | None:
     return pts
 
 
+def _median(xs):
+    """Median of a list of numbers (None for empty) — no `statistics` dep."""
+    xs = sorted(xs)
+    n = len(xs)
+    if n == 0:
+        return None
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
+def _merge_tracker_points(sources, factor=TRACKER_GAP_FACTOR,
+                          min_gap=TRACKER_MIN_GAP_SECONDS):
+    """Merge several track sources into one line (track-builder apply_merge).
+
+    `sources` = [(kind, points), ...] where kind is "gpx" | "log" | "tes" and
+    points are [(datetime, lat, lon, alt|None)]. The .gpx points are the
+    precise primary line; .log/.tes points only fill holes where the nearest
+    primary point is farther than ``max(median .gpx cadence * factor,
+    min_gap)`` seconds. Exact-timestamp duplicates collapse, then the line is
+    re-sorted. With no .gpx source every secondary point is kept (deduped) —
+    there is no primary to duplicate.
+
+    Returns ``(points, n_primary, n_fill, n_skip)``.
+    """
+    primary = [p for kind, pts in sources if kind == "gpx" for p in pts]
+    filler_lists = [pts for kind, pts in sources if kind != "gpx"]
+    base, seen = [], set()
+    for p in sorted(primary, key=lambda p: p[0]):
+        if p[0] in seen:
+            continue
+        seen.add(p[0])
+        base.append(p)
+    if not base:
+        out, s2 = [], set()
+        for pts in filler_lists:
+            for p in pts:
+                if p[0] not in s2:
+                    s2.add(p[0])
+                    out.append(p)
+        out.sort(key=lambda p: p[0])
+        return out, 0, len(out), 0
+    times = [p[0] for p in base]
+    deltas = [(b - a).total_seconds() for a, b in zip(times, times[1:])]
+    deltas = [d for d in deltas if d > 0]
+    cadence = _median(deltas) or 1.0
+    tracker_gap = max(cadence * factor, min_gap)
+    kept, n_skip = [], 0
+    for pts in filler_lists:
+        for p in pts:
+            i = bisect.bisect_left(times, p[0])
+            near = None
+            if i < len(times):
+                near = abs((times[i] - p[0]).total_seconds())
+            if i > 0:
+                d = abs((times[i - 1] - p[0]).total_seconds())
+                if near is None or d < near:
+                    near = d
+            if near is None or near > tracker_gap:
+                if p[0] not in seen:
+                    seen.add(p[0])
+                    kept.append(p)
+            else:
+                n_skip += 1
+    merged = base + kept
+    merged.sort(key=lambda p: p[0])
+    return merged, len(base), len(kept), n_skip
+
+
 def _tracker_nearest(times, target, tol):
     """Index of the nearest time in the sorted `times` list within `tol`
     seconds of `target`, else None."""
@@ -1495,18 +1573,25 @@ def _haversine_km(la1, lo1, la2, lo2) -> float:
 
 
 class _TrackerInfo:
-    """A parsed GPS track, aligned to the photos' clock, ready to geotag."""
+    """A parsed GPS track, aligned to the photos' clock, ready to geotag.
 
-    __slots__ = ("folder", "path", "kind", "points", "times", "offset")
+    When several track files were merged for one folder (see
+    `_merge_tracker_points`), `points` is the merged line, `path`/`kind` name
+    the primary (.gpx) source and `sources` lists every contributing file.
+    """
+
+    __slots__ = ("folder", "path", "kind", "points", "times", "offset",
+                 "sources")
 
     def __init__(self, folder: Path, path: Path, kind: str, points):
         self.folder = folder              # resolved folder the tracker lives in
         self.path = path
-        self.kind = kind                  # "gpx" | "log" | "tes"
+        self.kind = kind                  # "gpx" | "log" | "tes" | "merged"
         # sorted [(datetime, lat, lon, alt|None)]
         self.points = sorted(points, key=lambda p: p[0])
         self.times = [p[0] for p in self.points]
         self.offset = 0.0
+        self.sources = [path.name]        # contributing file basenames
 
     def lookup(self, dt):
         """(lat, lon, alt) for a capture time, or None if outside the track.
@@ -1608,10 +1693,14 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
     in an ancestor up to TRACKER_SCAN_DEPTH — e.g. the scan root) AND from
     `tracks_dir`, a dedicated GPS folder (like track-builder's --gpx-dir) that
     keeps the day's .gpx/.LOG/.TES outside the photo tree. For each folder the
-    best track is the one whose TIME SPAN best matches that folder's photo
-    window (most overlap wins), not merely the nearest file — a folder's own
-    stale track never blocks the correct day's track in the root / tracks-dir.
-    Format preference (.gpx > .LOG > .TES) and proximity break ties. All three
+    track is chosen by TIME SPAN: every candidate whose points fall within
+    tolerance of a photo (at the auto-aligned clock offset) is used, and when
+    several align they are MERGED track-builder style — the .gpx points are
+    the precise primary line and .LOG/.TES points fill only the real holes
+    (see `_merge_tracker_points`), so the folder gets the most complete track
+    without duplicating the dense line. A folder's own stale track never
+    blocks the correct day's track in the root / tracks-dir. Format
+    preference (.gpx > .LOG > .TES) and proximity break ties. All three
     formats carry full date+time in every point (.TES packs a 32-bit datetime
     per record), so matching is purely by time plus the auto-aligned offset.
     """
@@ -1715,9 +1804,12 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
             notes.append(f"{_folder_note(folder)}: photos have no capture "
                          "time - no tracker used")
             continue
-        chosen: _TrackerInfo | None = None
-        chosen_prox = TRACKER_SCAN_DEPTH
-        chosen_overlap = 0.0
+        # Gate every candidate under ONE clock (the best aligning source's
+        # offset — all trackers log UTC, the camera has one clock). Secondary
+        # sources merge only when they also align on that same clock, so a
+        # different-timezone file never pollutes the line.
+        primary_off: float | None = None
+        aligned: list = []                # (cand, prox, overlap, raw)
         for cand, prox, overlap, raw in cand_list:
             off = _align_tracker_offset([p[0] for p in raw], dts,
                                         TRACKER_TOL_SECONDS)
@@ -1727,18 +1819,52 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
                              f"of any track point - not used for "
                              f"{_folder_note(folder)}")
                 continue
-            chosen = _TrackerInfo(cand.resolve().parent, cand,
-                                  cand.suffix.lower()[1:], raw)
-            chosen.offset = off
-            chosen_prox = prox
-            chosen_overlap = overlap
-            break
-        if chosen is None:
+            if primary_off is None:
+                primary_off = off
+            elif cand.suffix.lower() != ".gpx":
+                cand_times = [p[0] for p in raw]
+                if not any(_tracker_nearest(
+                        cand_times, pt + timedelta(seconds=primary_off),
+                        TRACKER_TOL_SECONDS) is not None for pt in dts):
+                    notes.append(f"track {cand.name} "
+                                 f"({cand.suffix.lower()[1:]}): aligns only at "
+                                 f"a different clock (offset {off:g}s vs "
+                                 f"{primary_off:g}s) - not merged for "
+                                 f"{_folder_note(folder)}")
+                    continue
+            aligned.append((cand, prox, overlap, raw))
+        if not aligned:
             if not cand_list:
                 notes.append(f"{_folder_note(folder)}: no GPS track file found "
                              "(no .gpx/.LOG/.TES in the folder tree or "
                              "--tracks-dir)")
             continue
+        if len(aligned) == 1:
+            cand, prox, overlap, raw = aligned[0]
+            chosen = _TrackerInfo(cand.resolve().parent, cand,
+                                  cand.suffix.lower()[1:], raw)
+            chosen_prox = prox
+            chosen_overlap = overlap
+        else:
+            # Source-priority merge: .gpx primary line, .LOG/.TES hole-fill.
+            merged, n_primary, n_fill, n_skip = _merge_tracker_points(
+                [(cand.suffix.lower()[1:], raw)
+                 for cand, _p, _o, raw in aligned])
+            primary_cand = next(
+                (c for c in aligned if c[0].suffix.lower() == ".gpx"),
+                aligned[0])
+            cand, prox, overlap, _ = primary_cand
+            chosen = _TrackerInfo(cand.resolve().parent, cand,
+                                  "merged" if n_fill else
+                                  cand.suffix.lower()[1:], merged)
+            chosen.sources = [c.name for c, _p, _o, _r in aligned]
+            chosen_prox = prox
+            chosen_overlap = overlap
+            notes.append(f"track merge: {len(aligned)} source(s) for "
+                         f"{_folder_note(folder)} -> {n_primary} primary "
+                         f".gpx point(s), {n_fill} gap-fill point(s), "
+                         f"{n_skip} too-close point(s) skipped")
+        chosen.offset = primary_off or 0.0
         n_match = 0
         for p in folder_files.get(folder, []):
             meta = meta_map.get(str(p.resolve()), {})
@@ -1749,9 +1875,15 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
         registry[folder] = chosen
         match_desc = (f"time-match {int(round(chosen_overlap // 60))}m"
                       if chosen_overlap else "aligned by clock offset")
-        notes.append(f"track {chosen.path.name} ({chosen.kind}): GPS for "
-                     f"{n_match} GPS-less photo(s) in {_folder_note(folder)} "
-                     f"[{match_desc}, {_tracker_source_label(chosen_prox)}]")
+        if len(aligned) > 1:
+            src_desc = " + ".join(chosen.sources)
+            notes.append(f"track {src_desc} (merged {chosen.kind}): GPS for "
+                         f"{n_match} GPS-less photo(s) in {_folder_note(folder)} "
+                         f"[{match_desc}, {_tracker_source_label(chosen_prox)}]")
+        else:
+            notes.append(f"track {chosen.path.name} ({chosen.kind}): GPS for "
+                         f"{n_match} GPS-less photo(s) in {_folder_note(folder)} "
+                         f"[{match_desc}, {_tracker_source_label(chosen_prox)}]")
     return registry, notes
 
 
@@ -1816,8 +1948,8 @@ def write_folder_gpx(folder: Path, info: _TrackerInfo, photo_dts,
     lats = [p[1] for p in line]
     lons = [p[2] for p in line]
     creator = creator or f"birdid {PIPELINE_VERSION}"
-    desc = (f"{name} - {len(waypoints)} photo(s), track from "
-            f"{info.path.name}")
+    src_desc = " + ".join(getattr(info, "sources", None) or [info.path.name])
+    desc = (f"{name} - {len(waypoints)} photo(s), track from {src_desc}")
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         f'<gpx version="1.1" creator="{escape(creator)}" '
@@ -1901,8 +2033,10 @@ class _FolderTrackCollector:
             if dry_run:
                 out = folder_p / _gpx_output_name(folder_p)
                 n_wpt = len(self.pos.get(folder, []))
+                src_desc = " + ".join(getattr(info, "sources", None)
+                                      or [info.path.name])
                 lines.append(f"[track-gpx] would write {out} ({n_wpt} photo "
-                             f"waypoint(s), track from {info.path.name})")
+                             f"waypoint(s), track from {src_desc})")
                 continue
             res = write_folder_gpx(folder_p, info, dts, self.pos.get(folder, []))
             if res is None:
@@ -1910,8 +2044,10 @@ class _FolderTrackCollector:
                              "inside the photo window - no GPX written")
                 continue
             out, n_line, n_wpt = res
+            src_desc = " + ".join(getattr(info, "sources", None)
+                                  or [info.path.name])
             lines.append(f"[track-gpx] wrote {out} ({n_line} track point(s) "
-                         f"from {info.path.name}, {n_wpt} photo waypoint(s))")
+                         f"from {src_desc}, {n_wpt} photo waypoint(s))")
         return lines
 
 

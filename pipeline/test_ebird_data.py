@@ -752,6 +752,67 @@ def run():
           src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
           f"{src} {lat} {lon}")
 
+    # --- source-priority merge: .gpx primary + .LOG/.TES hole-fill ---
+    # track-builder's apply_merge ported into the registry: a folder with
+    # several track files gets ONE merged line — the .gpx points are the
+    # primary, and .LOG/.TES points only fill holes farther than
+    # max(median .gpx cadence * 5, 2) seconds from any primary point.
+    import statistics as _st
+    md = datetime(2026, 5, 1)
+    g1 = (md + timedelta(seconds=0), 1.30, 103.81, None)
+    g2 = (md + timedelta(seconds=30), 1.31, 103.82, None)
+    l_close = (md + timedelta(seconds=45), 1.305, 103.815, 12.0)  # 15s from g2
+    l_gap = (md + timedelta(seconds=300), 1.40, 103.90, 12.0)     # 270s from g2
+    merged, n_primary, n_fill, n_skip = birdid._merge_tracker_points(
+        [("gpx", [g1, g2]), ("log", [l_close, l_gap])])
+    check("merge: .gpx primary kept, near .log point skipped, hole filled",
+          n_primary == 2 and n_fill == 1 and n_skip == 1
+          and [p[0] for p in merged]
+          == [md, md + timedelta(seconds=30), md + timedelta(seconds=300)]
+          and merged[-1][3] == 12.0,   # altitude carried from the .log filler
+          f"{n_primary}/{n_fill}/{n_skip} -> {[p[0] for p in merged]}")
+    only_log = birdid._merge_tracker_points([("log", [l_gap])])
+    check("merge: no .gpx primary -> every .log point kept (deduped)",
+          len(only_log[0]) == 1 and only_log[0][0][0] == l_gap[0],
+          f"{len(only_log[0])}")
+
+    def _rmc(t, lat, lon):
+        nla = f"{int(lat):02d}{(lat - int(lat)) * 60:07.4f}"
+        nlo = f"{int(lon):03d}{(lon - int(lon)) * 60:07.4f}"
+        return (f"$GPRMC,{t:%H%M%S}.000,A,{nla},N,{nlo},E,0.0,0.0,"
+                f"{t.day:02d}{t.month:02d}{t.year % 100:02d},,,A*00\r\n")
+    pm = Path(tempfile.mkdtemp(prefix="birdid_merge_"))
+    day10 = datetime(2026, 5, 1, 10, 0, 0)     # everything on one clock
+    (pm / "track.gpx").write_text(
+        '<?xml version="1.0"?><gpx version="1.1" '
+        'xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+        f'<trkpt lat="1.30" lon="103.81"><time>2026-05-01T10:00:00Z</time></trkpt>'
+        f'<trkpt lat="1.31" lon="103.82"><time>2026-05-01T10:00:30Z</time></trkpt>'
+        '</trkseg></trk></gpx>', encoding="utf-8")
+    (pm / "gap.LOG").write_text(
+        "".join([_rmc(day10 + timedelta(seconds=45), 1.305, 103.815),
+                 _rmc(day10 + timedelta(seconds=300), 1.40, 103.90)]),
+        encoding="utf-8")
+    capsM, metaM = [], {}
+    for i, dt_off in enumerate((5, 40, 300)):     # 10:00:05, 10:00:40, 10:05:00
+        c, ph = _mk_cap(pm, f"IMG_{i:04d}")
+        capsM.append(c)
+        metaM[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": day10 + timedelta(seconds=dt_off)}
+    regM, notesM = birdid.build_tracker_registry(capsM, metaM)
+    infoM = regM.get(str(pm.resolve()))
+    check("merge: registry uses the .gpx + .LOG merged line",
+          infoM is not None and infoM.kind == "merged"
+          and len(infoM.points) == 3 and infoM.path.name == "track.gpx"
+          and "gap.LOG" in infoM.sources, f"{notesM}")
+    check("merge: a GPS-less photo in the .log-filled hole geotags",
+          birdid.resolve_location(capsM[2].primary(),
+                                  metaM[str(capsM[2].primary().resolve())],
+                                  {}, regM)[2] == "tracker"
+          and abs(birdid.resolve_location(
+              capsM[2].primary(), metaM[str(capsM[2].primary().resolve())],
+              {}, regM)[0] - 1.40) < 1e-4, f"{notesM}")
+
     # --- per-folder GPX output (track-builder parity) ---
     import xml.etree.ElementTree as ET
     NS = "{http://www.topografix.com/GPX/1/1}"
