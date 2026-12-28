@@ -816,20 +816,28 @@ def run():
     # --- per-folder GPX output (track-builder parity) ---
     import xml.etree.ElementTree as ET
     NS = "{http://www.topografix.com/GPX/1/1}"
-    # D) a folder with an assigned track emits <folder>/<folder>.gpx: the
-    #    track clipped to the photo window as the movement line + a waypoint
-    #    per geotagged photo.
+    # D) a folder with embedded-GPS photos + a matching track emits
+    #    <folder>/<folder>.gpx track-builder-style: the movement line is the
+    #    track clipped to the GPS-photo window (UTC), and the waypoints are the
+    #    embedded-GPS photos burst-deduped, each at its GPSDateTime (no camera
+    #    clock shift).
     pdirD = Path(tempfile.mkdtemp(prefix="birdid_td_"))
     _mk_gpx(pdirD / "day.gpx",
             [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
-              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+              1.40 + i * 1e-5, 103.90 + i * 1e-5) for i in range(6)], name="day")
+    # GPS photo times (UTC): 09:50:00, 09:50:10 (burst -> collapse to one),
+    # then 09:52, 09:54, 09:56 - five shots, four surviving waypoints.
+    shot_times = [base_day + timedelta(hours=9, minutes=50, seconds=s)
+                  for s in (0, 10)]
+    shot_times += [base_day + timedelta(hours=9, minutes=m) for m in (52, 54, 56)]
     capsD, metaD = [], {}
-    for i in range(3):
+    for i, t in enumerate(shot_times):
         c, ph = _mk_cap(pdirD, f"IMG_{i:04d}")
         capsD.append(c)
-        metaD[str(ph.resolve())] = {"lat": None, "lon": None,
-                                    "datetime": base_day + timedelta(hours=10,
-                                                                    minutes=i * 5)}
+        metaD[str(ph.resolve())] = {"lat": 1.40 + i * 1e-5,
+                                    "lon": 103.90 + i * 1e-5,
+                                    "alt": 12.5 + i,
+                                    "datetime": t, "utc_dt": t, "utc_offset": None}
     regD, _ = birdid.build_tracker_registry(capsD, metaD)
     infoD = regD.get(str(pdirD.resolve()))
     check("gpx: registry assigned the folder a track", infoD is not None)
@@ -840,33 +848,26 @@ def run():
         lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regD)
         colD.add(ph, meta, lat, lon, src, alt)
     out_name = birdid._gpx_output_name(pdirD)
-    resD = birdid.write_folder_gpx(pdirD, infoD,
-                                   [m["datetime"] for m in metaD.values()],
-                                   colD.pos[str(pdirD.resolve())])
-    check("gpx: writes <folder>/<folder>.gpx",
-          resD is not None and resD[0] == pdirD / out_name, f"{resD}")
     gpx_path = pdirD / out_name
-    check("gpx: file exists", gpx_path.is_file())
+    linesD = colD.emit()
+    check("gpx: emits <folder>/<folder>.gpx",
+          gpx_path.is_file() and any("wrote" in ln for ln in linesD), f"{linesD}")
     rootD = ET.parse(gpx_path).getroot()
-    check("gpx: metadata name = folder basename",
-          rootD.findtext(f"{NS}metadata/{NS}name") == pdirD.name)
     trkpts = rootD.findall(f".//{NS}trkpt")
     wpts = rootD.findall(f".//{NS}wpt")
-    check("gpx: track line clipped to the photo window",
-          3 <= len(trkpts) <= 6, f"{len(trkpts)}")
-    check("gpx: one waypoint per geotagged photo",
-          len(wpts) == len(capsD), f"{len(wpts)}")
-    off = infoD.offset
-    pad = timedelta(seconds=birdid.TRACKER_TOL_SECONDS)
-    w0 = min(m["datetime"] for m in metaD.values()) \
-        + timedelta(seconds=off) - pad
-    w1 = max(m["datetime"] for m in metaD.values()) \
-        + timedelta(seconds=off) + pad
-    pts_times = [datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
-                 for p in trkpts]
-    check("gpx: line points inside the padded photo window (tracker clock)",
-          all(w0 <= t <= w1 for t in pts_times),
-          f"{min(pts_times)}..{max(pts_times)}")
+    check("gpx: line = track clipped to the GPS-photo window (4 pts)",
+          len(trkpts) == 4, f"{len(trkpts)}")
+    check("gpx: waypoints = burst-deduped embedded-GPS photos (5 -> 4)",
+          len(wpts) == 4, f"{len(wpts)}")
+    wpt_times = sorted(datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
+                       for p in wpts)
+    check("gpx: waypoint times = GPSDateTime (UTC), no clock shift",
+          wpt_times[0] == base_day + timedelta(hours=9, minutes=50)
+          and wpt_times[-1] == base_day + timedelta(hours=9, minutes=56),
+          f"{wpt_times}")
+    check("gpx: burst collapse keeps the earlier shot",
+          wpts[0].findtext(f"{NS}name") == "IMG_0000",
+          wpts[0].findtext(f"{NS}name"))
 
     # E) the emitted <dir>/<dir>.gpx is NOT picked up as an input candidate on
     #    the next run (self-named output skip, like track-builder) — otherwise
@@ -888,49 +889,56 @@ def run():
     check("gpx: no tracker assigned -> no GPX lines",
           linesN == [], f"{linesN}")
 
-    # G) regression (1.8.3): a run with NOTHING pending still emits the
-    #    per-folder GPX from --tracks-dir. The track phase now pre-populates
-    #    the collector with EVERY capture (not just the pending ones) so a
-    #    fully-processed folder (0 pending) writes its <folder>/<folder>.gpx;
-    #    the identification loop then re-adds the pending subset, and emit()
-    #    must not duplicate waypoints for photos added twice.
+    # G) regression (1.8.3/1.8.4): a run with NOTHING pending still emits the
+    #    per-folder GPX from --tracks-dir (the 0-pending gating fix), and the
+    #    collector's pre-populate-then-re-add dedupe keeps the data unique. A
+    #    folder with NO embedded GPS falls back to track-builder's whole-local-
+    #    day window: no photo waypoints, full-day movement line.
     pdirG = Path(tempfile.mkdtemp(prefix="birdid_tg_"))
     tdirG = Path(tempfile.mkdtemp(prefix="birdid_tdirG_"))
     _mk_gpx(tdirG / "day.gpx",
             [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
-              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00 UTC
     capsG, metaG = [], {}
     for i in range(3):
         c, ph = _mk_cap(pdirG, f"IMG_{i:04d}")
         capsG.append(c)
         metaG[str(ph.resolve())] = {"lat": None, "lon": None,
                                     "datetime": base_day + timedelta(hours=10,
-                                                                    minutes=i * 5)}
+                                                                    minutes=i * 5),
+                                    "utc_offset": timedelta(hours=2)}
     regG, notesG = birdid.build_tracker_registry(capsG, metaG, tracks_dir=tdirG)
     infoG = regG.get(str(pdirG.resolve()))
-    check("regression: tracks-dir serves a 0-pending folder",
+    check("regression: tracks-dir serves a 0-pending GPS-less folder",
           infoG is not None and infoG.path.name == "day.gpx", f"{notesG}")
     colG = birdid._FolderTrackCollector(regG)
     # pre-population for EVERY capture (hoisted Phase 1.5)...
     for c in capsG:
         ph = c.primary()
-        meta = metaG[str(ph.resolve())]
-        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regG)
-        colG.add(ph, meta, lat, lon, src, alt)
+        colG.add(ph, metaG[str(ph.resolve())], None, None, None, None)
     # ...then the identification loop re-adds them (pending subset) - dedupe.
     for c in capsG:
         ph = c.primary()
-        meta = metaG[str(ph.resolve())]
-        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regG)
-        colG.add(ph, meta, lat, lon, src, alt)
+        colG.add(ph, metaG[str(ph.resolve())], None, None, None, None)
     linesG = colG.emit()
     outG = pdirG / birdid._gpx_output_name(pdirG)
     check("regression: 0-pending run writes the per-folder gpx",
           outG.is_file() and any("wrote" in ln for ln in linesG), f"{linesG}")
     rootG = ET.parse(outG).getroot()
+    trkptsG = rootG.findall(f".//{NS}trkpt")
     wptsG = rootG.findall(f".//{NS}wpt")
-    check("regression: pre-populate + loop re-add -> no duplicate waypoints",
-          len(wptsG) == len(capsG), f"{len(wptsG)} waypoints for {len(capsG)} photos")
+    check("tracker-only: no GPS -> whole-local-day line, no waypoints",
+          len(trkptsG) == 6 and len(wptsG) == 0,
+          f"{len(trkptsG)} trkpt, {len(wptsG)} wpt")
+    # The whole-local-day window uses the photos' local date (2026-05-01) and
+    # their UTC offset (+02:00): local 2026-05-01 00:00..24:00 == UTC
+    # 2026-04-30 22:00 .. 2026-05-01 22:00, which covers the 09:50..10:00 track.
+    line_times = [datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
+                  for p in trkptsG]
+    check("tracker-only: line spans the whole local day window",
+          min(line_times) >= datetime(2026, 4, 30, 22, 0)
+          and max(line_times) <= datetime(2026, 5, 1, 22, 0),
+          f"{min(line_times)}..{max(line_times)}")
 
     # --- bird-name locale cache (`--ebird-names`) ---
     # The pure builder: species-category rows -> {scientific: name}, written

@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.8.3"
+PIPELINE_VERSION = "1.8.4"
 
 
 def _git_commit_short() -> str | None:
@@ -1011,8 +1011,28 @@ def _exif_one_chunk(paths: list[Path]) -> dict[str, dict]:
                     break
                 except ValueError:
                     continue
+        # The GPS/track phase works in UTC: GPS track files (.gpx/.LOG/.TES)
+        # log UTC, and track-builder geotags by the photo's absolute time. Use
+        # GPSDateTime when the photo carries it (the camera's GPS clock - the
+        # same clock the trackers log, so they align with zero drift), else the
+        # local DateTimeOriginal shifted by OffsetTimeOriginal. Kept separate
+        # from `datetime` (the naive LOCAL wall clock) because that stays the
+        # display / bird:datetime value.
+        utc_dt = None
+        gps_raw = d.get("GPSDateTime")
+        if gps_raw and str(gps_raw).strip() not in ("-", ""):
+            try:
+                g = str(gps_raw).strip().replace("T", " ").replace("Z", "")
+                utc_dt = datetime.strptime(g[:19], "%Y:%m:%d %H:%M:%S")
+            except ValueError:
+                utc_dt = None
+        utc_off = _parse_exif_offset(d.get("OffsetTimeOriginal"))
+        if utc_dt is None and dt is not None and utc_off is not None:
+            utc_dt = dt - utc_off
         meta_map[src] = {"lat": lat, "lon": lon, "alt": _gps_alt(d),
                          "datetime": dt,
+                         "utc_dt": utc_dt,
+                         "utc_offset": utc_off,
                          "datetime_utc": capture_datetime_utc(
                              dt, d.get("OffsetTimeOriginal"), d.get("GPSDateTime")),
                          "rating": _xmp_rating(d.get("Rating")),
@@ -1185,7 +1205,7 @@ def resolve_location(path: Path, meta: dict,
     if tracker_map:
         info = tracker_map.get(str(folder))
         if info is not None:
-            loc = info.lookup(meta.get("datetime"))
+            loc = info.lookup(meta.get("utc_dt") or meta.get("datetime"))
             if loc is not None:
                 return loc[0], loc[1], "tracker", loc[2]
     if nearby_window is not None and meta.get("datetime") is not None:
@@ -1250,6 +1270,14 @@ def folder_date(path: Path) -> datetime | None:
 TRACKER_PRIORITY = (".gpx", ".log", ".tes")   # plain preference order
 TRACKER_TOL_SECONDS = 600.0                    # max |photo - track| gap to match
 TRACKER_SCAN_DEPTH = 4                         # folder + ancestors to search
+# Per-folder GPX output parity with the standalone track-builder's defaults
+# (bin/track-builder: --meters 5 / --burst-seconds 15 / --pad-seconds 0):
+# waypoints are the folder's embedded-GPS photos, collapsed to one per burst
+# (within this many meters AND seconds of the previous kept one), and the
+# movement line is the track clipped to the photo window with no extra padding.
+TRACKB_DEDUP_METERS = 5.0
+TRACKB_DEDUP_BURST_SECONDS = 15.0
+TRACKB_PAD_SECONDS = 0.0
 # Source-priority track merge (track-builder parity, bin/track-builder
 # apply_merge): a folder may have several track files for the same outing
 # (.gpx + .LOG + .TES). The .gpx is the precise primary line; .LOG/.TES points
@@ -1557,8 +1585,15 @@ def _align_tracker_offset(times, photo_times, tol):
         j = _tracker_nearest(times, t, tol)
         if j is not None:
             res.append((times[j] - t).total_seconds())
+    # Sub-step refinement: the MEDIAN residual (track-builder's reported
+    # "median clock delta"), not the mean — a photo that sits BETWEEN two
+    # track points (e.g. a burst shot) contributes a large nearest-point gap
+    # that is not a clock error, and a handful of those would skew a mean.
     if res:
-        best += int(round(sum(res) / len(res)))
+        res = sorted(res)
+        n = len(res)
+        med = res[n // 2] if n % 2 else (res[n // 2 - 1] + res[n // 2]) / 2
+        best += int(round(med))
     return best
 
 
@@ -1715,8 +1750,8 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
         folder = str(p.resolve().parent)
         folder_files[folder].append(p)
         meta = meta_map.get(str(p.resolve()), {})
-        if meta.get("datetime"):
-            folder_dts[folder].append(meta["datetime"])
+        if meta.get("utc_dt") or meta.get("datetime"):
+            folder_dts[folder].append(meta.get("utc_dt") or meta["datetime"])
     folder_window = {
         f: (min(dts), max(dts)) for f, dts in folder_dts.items() if dts
     }
@@ -1892,10 +1927,11 @@ def build_tracker_registry(pending, meta_map, tracks_dir=None):
 # --------------------------------------------------------------------------
 # Each folder that got an assigned GPS track also gets `<folder>/<folder>.gpx`:
 # the track's points clipped to the folder's photo window (the "where you
-# moved" line) plus a waypoint per photo with a resolved position. This is the
-# persistent artifact the standalone track-builder produces; the pipeline now
-# writes the same thing as a side output of a normal run. Disabled with
-# --no-track-gpx.
+# moved" line) plus a waypoint per embedded-GPS photo (burst-deduped). This is
+# the persistent artifact the standalone track-builder produces; the pipeline
+# now writes the same thing as a side output of a normal run, using UTC capture
+# times (GPSDateTime) so the window and waypoint times sit exactly on the track
+# clock. Disabled with --no-track-gpx.
 
 def _gpx_output_name(folder: Path) -> str:
     """`<folder>/<folder>.gpx` — track-builder's per-folder output name."""
@@ -1908,18 +1944,18 @@ def _fmt_track_time(t) -> str:
 
 
 def write_folder_gpx(folder: Path, info: _TrackerInfo, photo_dts,
-                     photo_positions, pad=TRACKER_TOL_SECONDS,
+                     photo_positions, pad=TRACKB_PAD_SECONDS,
                      creator=None) -> tuple[Path, int, int] | None:
     """Write the folder's per-folder GPX track exactly like track-builder does.
 
     Output is ``<folder>/<folder-name>.gpx``: the chosen track's points CLIPPED
     to the folder's photo window (converted to the tracker clock via
     ``info.offset`` and padded by ``pad`` seconds) form the ``<trkseg>``
-    movement line, and every photo with a resolved position is a ``<wpt>``.
-    Times are the TRACKER's clock (usually UTC), matching the source file.
-    ``photo_dts`` are the folder's capture datetimes in the CAMERA clock (used
-    only to clip the window); ``photo_positions`` is an iterable of
-    (name, dt, lat, lon, alt) with dt in the camera clock (alt may be None).
+    movement line, and each embedded-GPS photo (burst-deduped) is a ``<wpt>``
+    at its GPSDateTime. Times are the TRACKER's clock (usually UTC), matching
+    the source file. ``photo_dts`` are the folder's capture datetimes in UTC
+    (used to clip the window); ``photo_positions`` is an iterable of
+    (name, dt, lat, lon, alt) with dt in UTC (alt may be None).
 
     Returns ``(out_path, n_line, n_wpt)``, or None when there is nothing to
     write (no capture times, or no track point inside the window).
@@ -1937,11 +1973,9 @@ def write_folder_gpx(folder: Path, info: _TrackerInfo, photo_dts,
     if not line:
         return None
 
-    waypoints = []
-    for name, dt, lat, lon, alt in photo_positions:
-        if lat is None or lon is None or dt is None:
-            continue
-        waypoints.append((name, dt, lat, lon, alt))
+    waypoints = _trackb_waypoints([
+        (name, dt, lat, lon, alt) for name, dt, lat, lon, alt in photo_positions
+        if lat is not None and lon is not None and dt is not None])
 
     out = folder / _gpx_output_name(folder)
     name = folder.name or "track"
@@ -1993,19 +2027,79 @@ def write_folder_gpx(folder: Path, info: _TrackerInfo, photo_dts,
     return out, len(line), len(waypoints)
 
 
+def _trackb_waypoints(pos):
+    """Sort (name, dt, lat, lon, alt) waypoints by time and collapse burst
+    sequences exactly like track-builder's dedup() (bin/track-builder): drop a
+    waypoint within TRACKB_DEDUP_METERS AND TRACKB_DEDUP_BURST_SECONDS of the
+    previous KEPT one (keeps the earlier). Returns the sorted, deduped list."""
+    pos = sorted(pos, key=lambda p: p[1])
+    out = []
+    for p in pos:
+        if out:
+            last = out[-1]
+            if ((p[1] - last[1]).total_seconds() <= TRACKB_DEDUP_BURST_SECONDS
+                    and _haversine_km(last[2], last[3], p[2], p[3]) * 1000.0
+                    <= TRACKB_DEDUP_METERS):
+                continue
+        out.append(p)
+    return out
+
+
+def _whole_local_day_window(photos):
+    """Track-builder's tracker-only day window: (w0, w1) in UTC covering the
+    WHOLE local day of the folder's photos (bin/track-builder
+    wall_clock_day_window). `photos` = [(naive_local_dt, utc_offset|None), ...].
+    Uses the most common local date and the most common UTC offset (0 when none
+    is known). None when there are no photos."""
+    if not photos:
+        return None
+    offs = [o for _l, o in photos if o is not None]
+    if offs:
+        counts = {}
+        for o in offs:
+            counts[o] = counts.get(o, 0) + 1
+        off = max(counts, key=counts.get)
+    else:
+        off = timedelta(0)
+    counts = {}
+    for local, _o in photos:
+        if local is None:
+            continue
+        d = local.date()
+        counts[d] = counts.get(d, 0) + 1
+    if not counts:
+        return None
+    best = max(counts.values())
+    date = min(d for d, c in counts.items() if c == best)
+    w0 = datetime(date.year, date.month, date.day)
+    w1 = w0 + timedelta(days=1)
+    return w0 - off, w1 - off
+
+
 class _FolderTrackCollector:
-    """Per-folder accumulator for the per-folder GPX output.
+    """Per-folder accumulator for the per-folder GPX output (track-builder
+    parity).
 
     The classify run (and --upgrade-sidecars) resolve each photo's location
     inside a loop; this collects, for every folder that got a _TrackerInfo, the
-    capture datetimes and the resolved photo positions, so the GPX track can be
-    written once after the loop (or reported in --dry-run) without touching
-    build_tracker_registry's pure model."""
+    capture datetimes and the embedded-GPS photo positions, so the GPX track can
+    be written once after the loop (or reported in --dry-run) without touching
+    build_tracker_registry's pure model.
+
+    Mirrors track-builder: the movement line is the chosen track clipped to the
+    folder's photo window, and the <wpt> waypoints are the folder's
+    embedded-GPS photos (burst-deduped) each at its GPSDateTime. Photos without
+    embedded GPS never become waypoints — their position, if any, is already
+    written to their own sidecar, and a waypoint for each of hundreds of
+    captures would just clutter the track. A folder with NO embedded GPS at all
+    falls back to track-builder's whole-local-day window (no waypoints,
+    full-day line)."""
 
     def __init__(self, tracker_map):
         self.tracker_map = tracker_map or {}
-        self.dts: dict[str, list] = defaultdict(list)
-        self.pos: dict[str, list] = defaultdict(list)
+        self.gps_dts: dict[str, list] = defaultdict(list)   # embedded-GPS UTC times
+        self.pos: dict[str, list] = defaultdict(list)       # (name, utc_dt, lat, lon, alt)
+        self.local: dict[str, list] = defaultdict(list)     # (naive_local, utc_offset|None)
         # resolved paths already added - the track phase pre-populates the
         # collector for EVERY capture up front, and the identification loop
         # re-adds the pending ones, so without this every geotagged photo
@@ -2020,11 +2114,18 @@ class _FolderTrackCollector:
         if key in self._seen:
             return
         self._seen.add(key)
-        dt = meta.get("datetime")
-        if dt:
-            self.dts[folder].append(dt)
-        if gps_src in _GPS_SOURCES and lat is not None and lon is not None:
-            self.pos[folder].append((path.stem, dt, lat, lon, alt))
+        # Embedded-GPS photos are the track-builder waypoints: the track files
+        # and the camera's GPS share one clock, so GPSDateTime aligns directly.
+        if (meta.get("lat") is not None and meta.get("lon") is not None
+                and not (meta["lat"] == 0.0 and meta["lon"] == 0.0)):
+            gdt = meta.get("utc_dt")
+            if gdt:
+                self.gps_dts[folder].append(gdt)
+                self.pos[folder].append(
+                    (path.stem, gdt, meta["lat"], meta["lon"], meta.get("alt")))
+        # every capture's local clock + offset -> whole-local-day window fallback
+        if meta.get("datetime"):
+            self.local[folder].append((meta["datetime"], meta.get("utc_offset")))
 
     def emit(self, dry_run=False) -> list[str]:
         """Write the per-folder GPX files (or report them in --dry-run).
@@ -2034,20 +2135,28 @@ class _FolderTrackCollector:
         lines = []
         for folder, info in self.tracker_map.items():
             folder_p = Path(folder)
-            dts = self.dts.get(folder)
-            if not dts:
-                lines.append(f"[track-gpx] {folder_p.name}: photos have no "
-                             "capture time - no GPX track written")
-                continue
+            gdt = self.gps_dts.get(folder)
+            if gdt:
+                dts = sorted(gdt)
+                pos = _trackb_waypoints(self.pos.get(folder, []))
+            else:
+                # no embedded GPS: whole-local-day window, no waypoints
+                day = _whole_local_day_window(self.local.get(folder, []))
+                if day is None:
+                    lines.append(f"[track-gpx] {folder_p.name}: photos have no "
+                                 "capture time - no GPX track written")
+                    continue
+                dts = [day[0], day[1]]
+                pos = []
             if dry_run:
                 out = folder_p / _gpx_output_name(folder_p)
-                n_wpt = len(self.pos.get(folder, []))
+                n_wpt = len(pos)
                 src_desc = " + ".join(getattr(info, "sources", None)
                                       or [info.path.name])
                 lines.append(f"[track-gpx] would write {out} ({n_wpt} photo "
                              f"waypoint(s), track from {src_desc})")
                 continue
-            res = write_folder_gpx(folder_p, info, dts, self.pos.get(folder, []))
+            res = write_folder_gpx(folder_p, info, dts, pos)
             if res is None:
                 lines.append(f"[track-gpx] {folder_p.name}: no track points "
                              "inside the photo window - no GPX written")
@@ -8649,11 +8758,9 @@ def main():
             track_collector = _FolderTrackCollector(tracker_map)
             for cap in captures:
                 primary = cap.primary()
-                meta = meta_map.get(str(primary.resolve()), {})
-                lat, lon, src, alt = resolve_location(
-                    primary, meta, dir_gps, tracker_map, nearby_map,
-                    nearby_window)
-                track_collector.add(primary, meta, lat, lon, src, alt)
+                track_collector.add(
+                    primary, meta_map.get(str(primary.resolve()), {}),
+                    None, None, None, None)
 
         if not summary_lines:
 
