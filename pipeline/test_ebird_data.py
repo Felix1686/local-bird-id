@@ -653,6 +653,293 @@ def run():
           reg3[str(f3.resolve())].kind == "gpx",
           reg3[str(f3.resolve())].kind)
 
+    # --- track-builder integration: --tracks-dir + time-span assignment ---
+    def _mk_gpx(path, points, name="trk"):
+        """points = [(datetime, lat, lon)] -> a tiny one-segment GPX file."""
+        trkpts = "".join(
+            f'<trkpt lat="{la}" lon="{lo}"><time>{t.isoformat()}Z</time></trkpt>'
+            for t, la, lo in points)
+        path.write_text(
+            '<?xml version="1.0"?>'
+            '<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">'
+            f'<trk><name>{name}</name><trkseg>{trkpts}</trkseg></trk></gpx>',
+            encoding="utf-8")
+
+    # A) a dedicated --tracks-dir serves photo folders that have no track of
+    #    their own (the day's tracks live outside the photo tree).
+    pdirA = Path(tempfile.mkdtemp(prefix="birdid_ta_"))
+    tdirA = Path(tempfile.mkdtemp(prefix="birdid_tdir_"))
+    _mk_gpx(tdirA / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+    capsA, metaA = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(pdirA, f"IMG_{i:04d}")
+        capsA.append(c)
+        metaA[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 5)}
+    regA, notesA = birdid.build_tracker_registry(capsA, metaA, tracks_dir=tdirA)
+    infoA = regA.get(str(pdirA.resolve()))
+    check("--tracks-dir serves a GPS-less photo folder (no local track)",
+          infoA is not None and infoA.kind == "gpx"
+          and infoA.path.name == "day.gpx", f"{notesA}")
+    lat, lon, src, _ = birdid.resolve_location(
+        capsA[0].primary(), metaA[str(capsA[0].primary().resolve())], {}, regA)
+    check("tracks-dir track geotags the photo",
+          src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
+          f"{src} {lat} {lon}")
+
+    # B) time-span matching: two tracks in --tracks-dir, two subfolders shot on
+    #    different days -> each folder gets the track whose window matches it.
+    rootB = Path(tempfile.mkdtemp(prefix="birdid_tb_"))
+    fa = rootB / "shoot-morning"
+    fb = rootB / "shoot-afternoon"
+    fa.mkdir()
+    fb.mkdir()
+    tdirB = rootB / "gps"                      # --tracks-dir, outside the tree
+    tdirB.mkdir()
+    day2 = base_day + timedelta(days=1)
+    _mk_gpx(tdirB / "0501.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i),
+              1.30, 103.80) for i in range(61)], name="0501")   # day 1 09:50..10:50
+    _mk_gpx(tdirB / "0502.gpx",
+            [(day2 + timedelta(hours=9, minutes=50) + timedelta(minutes=i),
+              2.30, 104.80) for i in range(61)], name="0502")   # day 2 09:50..10:50
+    capsB, metaB = [], {}
+    for folder, day, coord in ((fa, base_day, (1.30, 103.80)),
+                               (fb, day2, (2.30, 104.80))):
+        for i in range(3):
+            c, ph = _mk_cap(folder, f"IMG_{i:04d}")
+            capsB.append(c)
+            metaB[str(ph.resolve())] = {"lat": None, "lon": None,
+                                        "datetime": day + timedelta(hours=10,
+                                                                    minutes=i * 10)}
+    regB, notesB = birdid.build_tracker_registry(capsB, metaB, tracks_dir=tdirB)
+    infoB1 = regB.get(str(fa.resolve()))
+    infoB2 = regB.get(str(fb.resolve()))
+    check("time-span: morning folder gets the day-1 track",
+          infoB1 is not None and infoB1.path.name == "0501.gpx", f"{notesB}")
+    check("time-span: afternoon folder gets the day-2 track",
+          infoB2 is not None and infoB2.path.name == "0502.gpx", f"{notesB}")
+
+    # C) a folder's own STALE track (no time overlap) loses to the scan-root
+    #    track that actually matches the photos (time-span beats proximity).
+    rootC = Path(tempfile.mkdtemp(prefix="birdid_tc_"))
+    fchild = rootC / "shoot"
+    fchild.mkdir()
+    stale_day = base_day - timedelta(days=3)
+    _mk_gpx(fchild / "stale.gpx",
+            [(stale_day + timedelta(hours=9) + timedelta(minutes=i), 9.0, 9.0)
+             for i in range(5)], name="stale")              # folder's own, wrong day
+    _mk_gpx(rootC / "today.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="today")  # scan root, right day
+    capsC, metaC = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(fchild, f"IMG_{i:04d}")
+        capsC.append(c)
+        metaC[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 10)}
+    regC, notesC = birdid.build_tracker_registry(capsC, metaC)
+    infoC = regC.get(str(fchild.resolve()))
+    check("a folder's stale track loses to the scan-root track that time-matches",
+          infoC is not None and infoC.path.name == "today.gpx", f"{notesC}")
+    lat, lon, src, _ = birdid.resolve_location(
+        capsC[0].primary(), metaC[str(capsC[0].primary().resolve())], {}, regC)
+    check("time-matched root track geotags the folder",
+          src == "tracker" and abs(lat - 1.4) < 1e-4 and abs(lon - 103.9) < 1e-4,
+          f"{src} {lat} {lon}")
+
+    # --- source-priority merge: .gpx primary + .LOG/.TES hole-fill ---
+    # track-builder's apply_merge ported into the registry: a folder with
+    # several track files gets ONE merged line — the .gpx points are the
+    # primary, and .LOG/.TES points only fill holes farther than
+    # max(median .gpx cadence * 5, 2) seconds from any primary point.
+    import statistics as _st
+    md = datetime(2026, 5, 1)
+    g1 = (md + timedelta(seconds=0), 1.30, 103.81, None)
+    g2 = (md + timedelta(seconds=30), 1.31, 103.82, None)
+    l_close = (md + timedelta(seconds=45), 1.305, 103.815, 12.0)  # 15s from g2
+    l_gap = (md + timedelta(seconds=300), 1.40, 103.90, 12.0)     # 270s from g2
+    merged, n_primary, n_fill, n_skip = birdid._merge_tracker_points(
+        [("gpx", [g1, g2]), ("log", [l_close, l_gap])])
+    check("merge: .gpx primary kept, near .log point skipped, hole filled",
+          n_primary == 2 and n_fill == 1 and n_skip == 1
+          and [p[0] for p in merged]
+          == [md, md + timedelta(seconds=30), md + timedelta(seconds=300)]
+          and merged[-1][3] == 12.0,   # altitude carried from the .log filler
+          f"{n_primary}/{n_fill}/{n_skip} -> {[p[0] for p in merged]}")
+    only_log = birdid._merge_tracker_points([("log", [l_gap])])
+    check("merge: no .gpx primary -> every .log point kept (deduped)",
+          len(only_log[0]) == 1 and only_log[0][0][0] == l_gap[0],
+          f"{len(only_log[0])}")
+
+    def _rmc(t, lat, lon):
+        nla = f"{int(lat):02d}{(lat - int(lat)) * 60:07.4f}"
+        nlo = f"{int(lon):03d}{(lon - int(lon)) * 60:07.4f}"
+        return (f"$GPRMC,{t:%H%M%S}.000,A,{nla},N,{nlo},E,0.0,0.0,"
+                f"{t.day:02d}{t.month:02d}{t.year % 100:02d},,,A*00\r\n")
+    pm = Path(tempfile.mkdtemp(prefix="birdid_merge_"))
+    day10 = datetime(2026, 5, 1, 10, 0, 0)     # everything on one clock
+    (pm / "track.gpx").write_text(
+        '<?xml version="1.0"?><gpx version="1.1" '
+        'xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'
+        f'<trkpt lat="1.30" lon="103.81"><time>2026-05-01T10:00:00Z</time></trkpt>'
+        f'<trkpt lat="1.31" lon="103.82"><time>2026-05-01T10:00:30Z</time></trkpt>'
+        '</trkseg></trk></gpx>', encoding="utf-8")
+    (pm / "gap.LOG").write_text(
+        "".join([_rmc(day10 + timedelta(seconds=45), 1.305, 103.815),
+                 _rmc(day10 + timedelta(seconds=300), 1.40, 103.90)]),
+        encoding="utf-8")
+    capsM, metaM = [], {}
+    for i, dt_off in enumerate((5, 40, 300)):     # 10:00:05, 10:00:40, 10:05:00
+        c, ph = _mk_cap(pm, f"IMG_{i:04d}")
+        capsM.append(c)
+        metaM[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": day10 + timedelta(seconds=dt_off)}
+    regM, notesM = birdid.build_tracker_registry(capsM, metaM)
+    infoM = regM.get(str(pm.resolve()))
+    check("merge: registry uses the .gpx + .LOG merged line",
+          infoM is not None and infoM.kind == "merged"
+          and len(infoM.points) == 3 and infoM.path.name == "track.gpx"
+          and "gap.LOG" in infoM.sources, f"{notesM}")
+    check("merge: a GPS-less photo in the .log-filled hole geotags",
+          birdid.resolve_location(capsM[2].primary(),
+                                  metaM[str(capsM[2].primary().resolve())],
+                                  {}, regM)[2] == "tracker"
+          and abs(birdid.resolve_location(
+              capsM[2].primary(), metaM[str(capsM[2].primary().resolve())],
+              {}, regM)[0] - 1.40) < 1e-4, f"{notesM}")
+
+    # --- per-folder GPX output (track-builder parity) ---
+    import xml.etree.ElementTree as ET
+    NS = "{http://www.topografix.com/GPX/1/1}"
+    # D) a folder with embedded-GPS photos + a matching track emits
+    #    <folder>/<folder>.gpx track-builder-style: the movement line is the
+    #    track clipped to the GPS-photo window (UTC), and the waypoints are the
+    #    embedded-GPS photos burst-deduped, each at its GPSDateTime (no camera
+    #    clock shift).
+    pdirD = Path(tempfile.mkdtemp(prefix="birdid_td_"))
+    _mk_gpx(pdirD / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.40 + i * 1e-5, 103.90 + i * 1e-5) for i in range(6)], name="day")
+    # GPS photo times (UTC): 09:50:00, 09:50:10 (burst -> collapse to one),
+    # then 09:52, 09:54, 09:56 - five shots, four surviving waypoints.
+    shot_times = [base_day + timedelta(hours=9, minutes=50, seconds=s)
+                  for s in (0, 10)]
+    shot_times += [base_day + timedelta(hours=9, minutes=m) for m in (52, 54, 56)]
+    capsD, metaD = [], {}
+    for i, t in enumerate(shot_times):
+        c, ph = _mk_cap(pdirD, f"IMG_{i:04d}")
+        capsD.append(c)
+        metaD[str(ph.resolve())] = {"lat": 1.40 + i * 1e-5,
+                                    "lon": 103.90 + i * 1e-5,
+                                    "alt": 12.5 + i,
+                                    "datetime": t, "utc_dt": t, "utc_offset": None}
+    regD, _ = birdid.build_tracker_registry(capsD, metaD)
+    infoD = regD.get(str(pdirD.resolve()))
+    check("gpx: registry assigned the folder a track", infoD is not None)
+    colD = birdid._FolderTrackCollector(regD)
+    for c in capsD:
+        ph = c.primary()
+        meta = metaD[str(ph.resolve())]
+        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regD)
+        colD.add(ph, meta, lat, lon, src, alt)
+    out_name = birdid._gpx_output_name(pdirD)
+    gpx_path = pdirD / out_name
+    linesD = colD.emit()
+    check("gpx: emits <folder>/<folder>.gpx",
+          gpx_path.is_file() and any("wrote" in ln for ln in linesD), f"{linesD}")
+    rootD = ET.parse(gpx_path).getroot()
+    trkpts = rootD.findall(f".//{NS}trkpt")
+    wpts = rootD.findall(f".//{NS}wpt")
+    check("gpx: line = track clipped to the GPS-photo window (4 pts)",
+          len(trkpts) == 4, f"{len(trkpts)}")
+    check("gpx: waypoints = burst-deduped embedded-GPS photos (5 -> 4)",
+          len(wpts) == 4, f"{len(wpts)}")
+    wpt_times = sorted(datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
+                       for p in wpts)
+    check("gpx: waypoint times = GPSDateTime (UTC), no clock shift",
+          wpt_times[0] == base_day + timedelta(hours=9, minutes=50)
+          and wpt_times[-1] == base_day + timedelta(hours=9, minutes=56),
+          f"{wpt_times}")
+    check("gpx: burst collapse keeps the earlier shot",
+          wpts[0].findtext(f"{NS}name") == "IMG_0000",
+          wpts[0].findtext(f"{NS}name"))
+
+    # E) the emitted <dir>/<dir>.gpx is NOT picked up as an input candidate on
+    #    the next run (self-named output skip, like track-builder) — otherwise
+    #    the output would be read back and re-emitted forever.
+    regE, notesE = birdid.build_tracker_registry(capsD, metaD)
+    infoE = regE.get(str(pdirD.resolve()))
+    check("gpx: emitted <dir>/<dir>.gpx is skipped as an input track",
+          infoE is not None and infoE.path.name == "day.gpx",
+          f"{infoE and infoE.path.name} | {notesE}")
+
+    # F) the collector reports in dry-run without writing; with no tracker
+    #    assigned there is nothing to emit.
+    before_mtime = gpx_path.stat().st_mtime_ns
+    linesD = colD.emit(dry_run=True)
+    check("gpx: dry-run reports 'would write' without touching the file",
+          any("would write" in ln for ln in linesD)
+          and gpx_path.stat().st_mtime_ns == before_mtime, f"{linesD}")
+    linesN = birdid._FolderTrackCollector({}).emit()
+    check("gpx: no tracker assigned -> no GPX lines",
+          linesN == [], f"{linesN}")
+
+    # G) regression (1.8.3/1.8.4): a run with NOTHING pending still emits the
+    #    per-folder GPX from --tracks-dir (the 0-pending gating fix), and the
+    #    collector's pre-populate-then-re-add dedupe keeps the data unique. A
+    #    folder with NO embedded GPS falls back to track-builder's whole-local-
+    #    day window: no photo waypoints, full-day movement line.
+    pdirG = Path(tempfile.mkdtemp(prefix="birdid_tg_"))
+    tdirG = Path(tempfile.mkdtemp(prefix="birdid_tdirG_"))
+    _mk_gpx(tdirG / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00 UTC
+    capsG, metaG = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(pdirG, f"IMG_{i:04d}")
+        capsG.append(c)
+        metaG[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 5),
+                                    "utc_offset": timedelta(hours=2)}
+    regG, notesG = birdid.build_tracker_registry(capsG, metaG, tracks_dir=tdirG)
+    infoG = regG.get(str(pdirG.resolve()))
+    check("regression: tracks-dir serves a 0-pending GPS-less folder",
+          infoG is not None and infoG.path.name == "day.gpx", f"{notesG}")
+    colG = birdid._FolderTrackCollector(regG)
+    # pre-population for EVERY capture (hoisted Phase 1.5)...
+    for c in capsG:
+        ph = c.primary()
+        colG.add(ph, metaG[str(ph.resolve())], None, None, None, None)
+    # ...then the identification loop re-adds them (pending subset) - dedupe.
+    for c in capsG:
+        ph = c.primary()
+        colG.add(ph, metaG[str(ph.resolve())], None, None, None, None)
+    linesG = colG.emit()
+    outG = pdirG / birdid._gpx_output_name(pdirG)
+    check("regression: 0-pending run writes the per-folder gpx",
+          outG.is_file() and any("wrote" in ln for ln in linesG), f"{linesG}")
+    rootG = ET.parse(outG).getroot()
+    trkptsG = rootG.findall(f".//{NS}trkpt")
+    wptsG = rootG.findall(f".//{NS}wpt")
+    check("tracker-only: no GPS -> whole-local-day line, no waypoints",
+          len(trkptsG) == 6 and len(wptsG) == 0,
+          f"{len(trkptsG)} trkpt, {len(wptsG)} wpt")
+    # The whole-local-day window uses the photos' local date (2026-05-01) and
+    # their UTC offset (+02:00): local 2026-05-01 00:00..24:00 == UTC
+    # 2026-04-30 22:00 .. 2026-05-01 22:00, which covers the 09:50..10:00 track.
+    line_times = [datetime.fromisoformat(p.findtext(f"{NS}time").rstrip("Z"))
+                  for p in trkptsG]
+    check("tracker-only: line spans the whole local day window",
+          min(line_times) >= datetime(2026, 4, 30, 22, 0)
+          and max(line_times) <= datetime(2026, 5, 1, 22, 0),
+          f"{min(line_times)}..{max(line_times)}")
+
     # --- bird-name locale cache (`--ebird-names`) ---
     # The pure builder: species-category rows -> {scientific: name}, written
     # under <data_dir>/names/<locale>.json. Subspecies/forms are dropped; the

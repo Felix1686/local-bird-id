@@ -259,10 +259,14 @@ def run():
         check("TES altitude kept",
               tes[0][3] == 120, repr(tes[0]))
         lg = tmp / "t.log"
-        lg.write_text("$GPRMC,080000.00,A,5200.0000,N,01300.0000,E,0.0,0.0,050126,,,A*XX\n")
+        lg.write_text("$GPGGA,080000.00,5200.0000,N,01300.0000,E,1,08,0.9,545.4,M,46.9,M,,*47\n"
+                      "$GPRMC,080000.00,A,5200.0000,N,01300.0000,E,0.0,0.0,050126,,,A*XX\n"
+                      "$GNRMC,080100.00,A,5201.0000,N,01301.0000,E,0.0,0.0,050126,,,A*XX\n")
         log = birdid.parse_log_track(lg)
-        check("LOG (GPRMC) has no altitude",
-              log[0][3] is None, repr(log[0]))
+        check("LOG altitude captured from paired GGA",
+              log[0][3] == 545.4, repr(log[0]))
+        check("LOG point without a paired GGA -> None altitude",
+              log[1][3] is None, repr(log[1]))
 
     print("\n== read_exif altitude ==")
     with tempfile.TemporaryDirectory(prefix="birdid-gps-") as tmpd:
@@ -621,6 +625,60 @@ def run():
         stages = {s for s, _, _ in rep.progress_calls}
         check("progress fired across scan/exif/upgrade phases",
               {"scan", "exif", "upgrade"} <= stages, str(stages))
+
+    print("\n== upgrade_sidecars: ExifTool-scattered sidecar still recognized ==")
+    with tempfile.TemporaryDirectory(prefix="birdid-upscat-") as tmpd:
+        tmp = Path(tmpd)
+        # The viewer writes bird:confirmed via ExifTool, which REWRITES the
+        # sidecar by scattering namespaces over several rdf:Description blocks
+        # (Iptc4xmpCore, aux, THEN bird, ...). A plain descs[0] bird-ness check
+        # would reject such a valid sidecar as "not a birdid sidecar"; it must
+        # be recognized from ANY block and still upgraded.
+        sc = tmp / "S.xmp"
+        sc.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/' x:xmptk='Image::ExifTool 13.68'>\n"
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\n"
+            " <rdf:Description rdf:about=''\n"
+            "  xmlns:Iptc4xmpCore='http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/'>\n"
+            "  <Iptc4xmpCore:CountryCode>DE</Iptc4xmpCore:CountryCode>\n"
+            " </rdf:Description>\n"
+            " <rdf:Description rdf:about=''\n"
+            "  xmlns:aux='http://ns.adobe.com/exif/1.0/aux/'>\n"
+            "  <aux:Lens>EF50mm f/1.8 STM</aux:Lens>\n"
+            " </rdf:Description>\n"
+            " <rdf:Description rdf:about=''\n"
+            f"  xmlns:bird='{birdid.BIRD_NS}'>\n"
+            "  <bird:species>\n"
+            "   <rdf:Seq><rdf:li>Coal Tit</rdf:li></rdf:Seq>\n"
+            "  </bird:species>\n"
+            "  <bird:status>done</bird:status>\n"
+            "  <bird:pipelineVersion>1.5.1</bird:pipelineVersion>\n"
+            " </rdf:Description>\n"
+            " <rdf:Description rdf:about=''\n"
+            "  xmlns:exif='http://ns.adobe.com/exif/1.0/'>\n"
+            "  <exif:DateTimeOriginal>2026-11-21T15:29:41+01:00</exif:DateTimeOriginal>\n"
+            " </rdf:Description>\n"
+            "</rdf:RDF></x:xmpmeta>\n")
+        # Bird-ness is detectable from ANY block (here the 3rd).
+        t = birdid._xmp_tree(sc)
+        check("scattered sidecar: _bird_desc finds the bird block",
+              birdid._bird_desc(t) is not None
+              and birdid._find(t, "//bird:pipelineVersion/text()") == ["1.5.1"],
+              str(birdid._find(t, "//bird:pipelineVersion/text()")))
+        up, sk = birdid.upgrade_sidecars(tmp, None)
+        check("scattered sidecar IS upgraded (not skipped as not-bird)",
+              up == 1 and sk == 0, f"upgraded={up} skipped={sk}")
+        t = birdid._xmp_tree(sc)
+        check("scattered sidecar now carries the current pipeline version",
+              birdid._find(t, "//bird:pipelineVersion/text()")
+              == [birdid.PIPELINE_VERSION],
+              str(birdid._find(t, "//bird:pipelineVersion/text()")))
+        # A second run is a no-op (the rewrite landed in the real bird block,
+        # so the version is read back correctly).
+        up2, _ = birdid.upgrade_sidecars(tmp, None)
+        check("scattered sidecar: second upgrade run is a no-op",
+              up2 == 0, f"upgraded={up2}")
 
     print("\n== upgrade_sidecars: --repair-taxonomy (opt-in dwc fix) ==")
     with tempfile.TemporaryDirectory(prefix="birdid-upgtax-") as tmpd:
