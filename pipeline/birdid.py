@@ -134,7 +134,7 @@ DEFAULT_REGION = "DE"
 # into every XMP sidecar (bird:pipelineVersion) and the manifest/report rows, so
 # a photo's sidecar records exactly which birdid wrote it. BUMP THIS on every
 # release; a sidecar that carries an older value was written by an older birdid.
-PIPELINE_VERSION = "1.8.2"
+PIPELINE_VERSION = "1.8.3"
 
 
 def _git_commit_short() -> str | None:
@@ -2006,11 +2006,20 @@ class _FolderTrackCollector:
         self.tracker_map = tracker_map or {}
         self.dts: dict[str, list] = defaultdict(list)
         self.pos: dict[str, list] = defaultdict(list)
+        # resolved paths already added - the track phase pre-populates the
+        # collector for EVERY capture up front, and the identification loop
+        # re-adds the pending ones, so without this every geotagged photo
+        # would appear twice as a waypoint (and its time twice in the window).
+        self._seen: set[str] = set()
 
     def add(self, path: Path, meta: dict, lat, lon, gps_src, alt):
         folder = str(path.resolve().parent)
         if folder not in self.tracker_map:
             return
+        key = str(path.resolve())
+        if key in self._seen:
+            return
+        self._seen.add(key)
         dt = meta.get("datetime")
         if dt:
             self.dts[folder].append(dt)
@@ -8590,8 +8599,24 @@ def main():
                             write_blocked = True
                             write_blocked_err = str(e)
 
-        if not summary_lines:
-            # --- Phase 1.5: one batched EXIF read for ALL photos, then GPS means ---
+        # --- Phase 1.5: one batched EXIF read for ALL photos, then GPS means ---
+        # Runs on EVERY real run (not --dry-run) that has captures — even when
+        # 0 are pending — so a fully-processed folder still gets its per-folder
+        # GPX track file (<folder>/<folder>.gpx) from a matched .gpx/.LOG/.TES
+        # (folder tree or --tracks-dir), exactly like the standalone
+        # track-builder. This phase used to sit inside the `if not summary_lines:`
+        # gate below, so a run with nothing to identify skipped it entirely and
+        # never produced the track file. --dry-run keeps the fast plan: no EXIF
+        # read, no track phase (and no model load - the 0-pending path never
+        # warms the classifier).
+        meta_map: dict = {}
+        dir_gps: dict = {}
+        nearby_map: dict = {}
+        tracker_map: dict = {}
+        track_collector = None
+        nearby_window = timedelta(minutes=args.gps_window_minutes) \
+            if args.gps_window_minutes > 0 else None
+        if captures and not args.dry_run:
             tui.set(stage="exif", message=f"reading EXIF for {len(captures)} captures")
             all_files = [f for cap in captures for f in cap.files]
             meta_map = read_exif_batch(
@@ -8599,8 +8624,6 @@ def main():
                 on_progress=lambda done, total: tui.progress(
                     "exif", done, total, f"reading EXIF for {len(captures)} captures"))
             dir_gps = compute_dir_gps(meta_map)
-            nearby_window = timedelta(minutes=args.gps_window_minutes) \
-                if args.gps_window_minutes > 0 else None
             nearby_map = compute_nearby_gps(meta_map) if nearby_window else {}
 
             # --- Phase 1.55: GPS track-file fallback (auto-detect) ---
@@ -8608,18 +8631,31 @@ def main():
             # have no GPS tag (region then resolves from coordinates instead of
             # prompting / defaulting). Tracks also come from --tracks-dir (a
             # dedicated GPS folder outside the photo tree); each folder gets the
-            # track whose time span best matches its photo window. Built here
-            # once, consulted per capture; the notes ARE the dry-run/report
+            # track whose time span best matches its photo window. Built from
+            # ALL scanned captures (not just pending) so a folder with nothing
+            # queued still gets its track; the notes ARE the run-log/report
             # visibility of the assignment.
-            tracker_map: dict = {}
             if not args.no_tracker:
                 tracker_map, tracker_notes = build_tracker_registry(
-                    pending, meta_map, tracks_dir=args.tracks_dir)
+                    captures, meta_map, tracks_dir=args.tracks_dir)
                 for note in tracker_notes:
                     tui.plain_line(note)
             # Per-folder GPX output (track-builder parity): collects each
             # capture's resolved position per folder, emitted after the loop.
+            # Populated for EVERY capture up front so the emitted GPX reflects
+            # the whole folder (a waypoint per geotagged photo) even when the
+            # identification loop below only touches the pending ones; the
+            # loop's add() is a dedupe no-op for already-seen photos.
             track_collector = _FolderTrackCollector(tracker_map)
+            for cap in captures:
+                primary = cap.primary()
+                meta = meta_map.get(str(primary.resolve()), {})
+                lat, lon, src, alt = resolve_location(
+                    primary, meta, dir_gps, tracker_map, nearby_map,
+                    nearby_window)
+                track_collector.add(primary, meta, lat, lon, src, alt)
+
+        if not summary_lines:
 
             # --- Phase 1.6: no-GPS region override (one question per run) ---
             # Photos with no usable GPS resolve to --region (default DE). In TUI
@@ -9154,7 +9190,7 @@ def main():
             # waypoints) — the same artifact track-builder produces, so the user
             # can see where they moved. --no-track-gpx turns it off; --dry-run
             # reports instead of writing.
-            if not args.no_track_gpx:
+            if not args.no_track_gpx and track_collector is not None:
                 for line in track_collector.emit(dry_run=args.dry_run):
                     tui.plain_line(line)
 
@@ -9250,6 +9286,17 @@ def main():
 
         else:
             # early exit (dry-run / nothing to do) - summary_lines already filled.
+            # Per-folder GPX track output (track-builder parity): a fully-
+            # processed folder (0 pending) still gets its <folder>/<folder>.gpx
+            # from the matched track (folder tree or --tracks-dir) even though
+            # nothing was queued for identification - Phase 1.5 above built the
+            # registry + collector for every real run, this just writes the
+            # files (the pending path emits its own at Phase 3.5). --dry-run
+            # never reaches here with a collector (Phase 1.5 is skipped).
+            if not args.dry_run and track_collector is not None \
+                    and not args.no_track_gpx:
+                for line in track_collector.emit(dry_run=False):
+                    tui.plain_line(line)
             # Still refresh the per-folder reports + parent index from the
             # manifest, so running a parent after its subfolders were processed
             # in separate runs still yields the hierarchical index.

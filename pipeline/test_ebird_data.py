@@ -888,6 +888,50 @@ def run():
     check("gpx: no tracker assigned -> no GPX lines",
           linesN == [], f"{linesN}")
 
+    # G) regression (1.8.3): a run with NOTHING pending still emits the
+    #    per-folder GPX from --tracks-dir. The track phase now pre-populates
+    #    the collector with EVERY capture (not just the pending ones) so a
+    #    fully-processed folder (0 pending) writes its <folder>/<folder>.gpx;
+    #    the identification loop then re-adds the pending subset, and emit()
+    #    must not duplicate waypoints for photos added twice.
+    pdirG = Path(tempfile.mkdtemp(prefix="birdid_tg_"))
+    tdirG = Path(tempfile.mkdtemp(prefix="birdid_tdirG_"))
+    _mk_gpx(tdirG / "day.gpx",
+            [(base_day + timedelta(hours=9, minutes=50) + timedelta(minutes=i * 2),
+              1.4, 103.9) for i in range(6)], name="day")   # 09:50..10:00
+    capsG, metaG = [], {}
+    for i in range(3):
+        c, ph = _mk_cap(pdirG, f"IMG_{i:04d}")
+        capsG.append(c)
+        metaG[str(ph.resolve())] = {"lat": None, "lon": None,
+                                    "datetime": base_day + timedelta(hours=10,
+                                                                    minutes=i * 5)}
+    regG, notesG = birdid.build_tracker_registry(capsG, metaG, tracks_dir=tdirG)
+    infoG = regG.get(str(pdirG.resolve()))
+    check("regression: tracks-dir serves a 0-pending folder",
+          infoG is not None and infoG.path.name == "day.gpx", f"{notesG}")
+    colG = birdid._FolderTrackCollector(regG)
+    # pre-population for EVERY capture (hoisted Phase 1.5)...
+    for c in capsG:
+        ph = c.primary()
+        meta = metaG[str(ph.resolve())]
+        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regG)
+        colG.add(ph, meta, lat, lon, src, alt)
+    # ...then the identification loop re-adds them (pending subset) - dedupe.
+    for c in capsG:
+        ph = c.primary()
+        meta = metaG[str(ph.resolve())]
+        lat, lon, src, alt = birdid.resolve_location(ph, meta, {}, regG)
+        colG.add(ph, meta, lat, lon, src, alt)
+    linesG = colG.emit()
+    outG = pdirG / birdid._gpx_output_name(pdirG)
+    check("regression: 0-pending run writes the per-folder gpx",
+          outG.is_file() and any("wrote" in ln for ln in linesG), f"{linesG}")
+    rootG = ET.parse(outG).getroot()
+    wptsG = rootG.findall(f".//{NS}wpt")
+    check("regression: pre-populate + loop re-add -> no duplicate waypoints",
+          len(wptsG) == len(capsG), f"{len(wptsG)} waypoints for {len(capsG)} photos")
+
     # --- bird-name locale cache (`--ebird-names`) ---
     # The pure builder: species-category rows -> {scientific: name}, written
     # under <data_dir>/names/<locale>.json. Subspecies/forms are dropped; the
